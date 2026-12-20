@@ -139,3 +139,32 @@ async fn cors_allows_only_configured_origin() {
     assert_eq!(other.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some("http://player.local:8000"));
     // browsers compare the returned origin with their own: a different page origin will not match, so it is refused.
 }
+
+#[tokio::test]
+async fn devices_list_revoke_and_status() {
+    let (app, parent, dev) = setup().await;
+    // device cannot see devices or status, parent can
+    assert_eq!(req(&app, "GET", "/v1/devices", Some(&dev), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(req(&app, "GET", "/v1/status", Some(&dev), None).await.0, StatusCode::FORBIDDEN);
+    // the device has been used once above? make sure last_seen gets set by a call
+    assert_eq!(req(&app, "GET", "/v1/policy", Some(&dev), None).await.0, StatusCode::OK);
+    let (st, list) = req(&app, "GET", "/v1/devices", Some(&parent), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "TV");
+    assert!(list[0]["last_seen"].is_number());
+    assert!(!list.to_string().contains(&dev), "tokens are never listed");
+    let (_, s) = req(&app, "GET", "/v1/status", Some(&parent), None).await;
+    assert_eq!(s["devices"], 1);
+    assert!(s["youtube_key_configured"].is_boolean(), "reports key presence only, never the key");
+    assert!(!s.to_string().contains("AIza"), "key never returned");
+    assert_eq!(s["youtube_daily"]["used"], 0);
+    // revoke: the token stops working at once; unknown id -> 404; parent token cannot be revoked
+    let id = list[0]["id"].as_i64().unwrap();
+    assert_eq!(req(&app, "DELETE", &format!("/v1/devices/{id}"), Some(&dev), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(req(&app, "DELETE", &format!("/v1/devices/{id}"), Some(&parent), None).await.0, StatusCode::OK);
+    assert_eq!(req(&app, "GET", "/v1/policy", Some(&dev), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(req(&app, "DELETE", &format!("/v1/devices/{id}"), Some(&parent), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(req(&app, "DELETE", "/v1/devices/1", Some(&parent), None).await.0, StatusCode::NOT_FOUND, "rowid 1 is the parent token");
+    assert_eq!(req(&app, "GET", "/v1/policy", Some(&parent), None).await.0, StatusCode::OK);
+}

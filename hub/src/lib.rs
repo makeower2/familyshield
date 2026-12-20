@@ -80,6 +80,15 @@ impl App {
         e.1 += cost;
         Ok(())
     }
+    fn usage(&self, key: &str, limit: u32, period: i64) -> Value {
+        let t = now();
+        let w = self.windows.lock().unwrap();
+        let (used, resets) = match w.get(key) {
+            Some((start, n)) if t - *start < period => (*n, *start + period - t),
+            _ => (0, period),
+        };
+        json!({"used": used, "limit": limit, "resets_in_s": resets})
+    }
     /// Reserve upstream YouTube calls for this caller; 429 with Retry-After when over budget.
     fn yt_budget(&self, who: &Caller, cost: u32) -> Result<(), (StatusCode, String)> {
         let l = self.limits;
@@ -141,12 +150,14 @@ pub fn open_with_limits(path: &str, yt: youtube::YtCfg, limits: Limits) -> rusql
     let c = if path == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     c.execute_batch(SCHEMA)?;
+    // additive migration for databases created before `last_seen` existed (error = column already there)
+    let _ = c.execute("ALTER TABLE tokens ADD COLUMN last_seen INTEGER", []);
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('mode','allowlist'),('shorts','block'),('rev','1')", [])?;
     let have: i64 = c.query_row("SELECT COUNT(*) FROM tokens WHERE role='parent'", [], |r| r.get(0))?;
     let mut first = None;
     if have == 0 {
         let t = new_token();
-        c.execute("INSERT INTO tokens VALUES(?1,'parent','initial',?2)", params![sha(&t), now()])?;
+        c.execute("INSERT INTO tokens(hash,role,name,created_at) VALUES(?1,'parent','initial',?2)", params![sha(&t), now()])?;
         first = Some(t);
     }
     Ok((Arc::new(App { db: Mutex::new(c), yt, limits, windows: Mutex::new(HashMap::new()) }), first))
@@ -171,7 +182,9 @@ pub fn router(app: S) -> Router {
         .route("/v1/settings", put(put_settings))
         .route("/v1/rules", get(list_rules).post(add_rule))
         .route("/v1/rules/:id", delete(del_rule))
-        .route("/v1/devices", post(add_device))
+        .route("/v1/devices", get(list_devices).post(add_device))
+        .route("/v1/devices/:id", delete(del_device))
+        .route("/v1/status", get(status))
         .route("/v1/youtube/videos", get(yt_videos))
         .route("/v1/youtube/uploads", get(yt_uploads))
         .route("/v1/decide", post(decide))
@@ -204,6 +217,11 @@ async fn auth(State(app): State<S>, mut req: Request<Body>, next: Next) -> Resul
         Some("device") => Role::Device,
         _ => return Err(StatusCode::UNAUTHORIZED),
     };
+    {
+        // at most one write per token per minute
+        let t = now();
+        let _ = app.db.lock().unwrap().execute("UPDATE tokens SET last_seen=?2 WHERE hash=?1 AND (last_seen IS NULL OR last_seen < ?2 - 60)", params![&hash, t]);
+    }
     if let Err(wait) = app.take(format!("req:{hash}"), 1, app.limits.req_per_min, 60) {
         return Ok(Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
@@ -371,8 +389,43 @@ async fn add_device(State(a): State<S>, Extension(r): Extension<Role>, Json(i): 
         return Err(bad("name required"));
     }
     let t = new_token();
-    a.db.lock().unwrap().execute("INSERT INTO tokens VALUES(?1,'device',?2,?3)", params![sha(&t), i.name.trim(), now()]).map_err(e500)?;
+    a.db.lock().unwrap().execute("INSERT INTO tokens(hash,role,name,created_at) VALUES(?1,'device',?2,?3)", params![sha(&t), i.name.trim(), now()]).map_err(e500)?;
     Ok(Json(json!({"token":t})))
+}
+
+async fn list_devices(State(a): State<S>, Extension(r): Extension<Role>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let mut st = c.prepare("SELECT rowid,name,created_at,last_seen FROM tokens WHERE role='device' ORDER BY rowid").map_err(e500)?;
+    let v: Vec<Value> = st
+        .query_map([], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"created_at":r.get::<_,i64>(2)?,"last_seen":r.get::<_,Option<i64>>(3)?})))
+        .map_err(e500)?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!(v)))
+}
+/// Revokes a device token immediately (parent tokens cannot be removed here).
+async fn del_device(State(a): State<S>, Extension(r): Extension<Role>, Path(id): Path<i64>) -> R {
+    parent_only(r)?;
+    let n = a.db.lock().unwrap().execute("DELETE FROM tokens WHERE rowid=?1 AND role='device'", [id]).map_err(e500)?;
+    if n == 0 {
+        return Err((StatusCode::NOT_FOUND, "no such device".into()));
+    }
+    Ok(Json(json!({"ok":true})))
+}
+async fn status(State(a): State<S>, Extension(r): Extension<Role>) -> R {
+    parent_only(r)?;
+    let (pending, devices, rev) = {
+        let c = a.db.lock().unwrap();
+        let n = |q: &str| c.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        (n("SELECT COUNT(*) FROM approvals WHERE status='pending'"), n("SELECT COUNT(*) FROM tokens WHERE role='device'"), setting(&c, "rev").unwrap_or_default())
+    };
+    Ok(Json(json!({
+        "youtube_key_configured": a.yt.key.is_some(),
+        "youtube_daily": a.usage("ytg", a.limits.yt_global_day, 86_400),
+        "limits": {"req_per_min": a.limits.req_per_min, "yt_per_token_hour": a.limits.yt_per_token_hour, "yt_global_day": a.limits.yt_global_day},
+        "pending_approvals": pending, "devices": devices, "rev": rev,
+    })))
 }
 
 #[derive(Deserialize)]
