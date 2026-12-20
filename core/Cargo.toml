@@ -1,0 +1,9 @@
+[package]
+name = "fs-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "FamilyShield core: DNS filtering decisions, blocklists, media policy, signature verification"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

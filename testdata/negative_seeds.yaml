@@ -1,0 +1,17 @@
+# Videa, která rodič označil jako nežádoucí (zdroj: požadavek vlastníka projektu).
+# Obsah NEBYL zkontrolován (prostředí nemá přístup na YouTube) – kategorie doplnit.
+# Vlastník potvrdil: videa jsou nevhodná pro děti, přestože jsou na YouTube označená jako dětský obsah.
+# Důvod (od vlastníka): nevhodné téma, obraz i zvuk – tedy všechny tři modality, ne jen text.
+# Použití: počáteční blokace podle ID + negativní příklady pro evaluační sadu (E5).
+# Parametry list=/start_radio= se ignorují (automatický mix YouTube = doporučování).
+version: 1
+items:
+  - id: yt:ybLEIWIoNn0
+    category: kids_labeled_inappropriate   # upřesnit: brainrot | doom_audio | scary | ai_slop | jiné
+    note: ""
+  - id: yt:68pnAMQSj4Y
+    category: kids_labeled_inappropriate
+    note: "původní URL obsahovala auto-mix list=RD68pnAMQSj4Y"
+  - id: yt:Sad3bNF237k
+    category: kids_labeled_inappropriate
+    note: ""

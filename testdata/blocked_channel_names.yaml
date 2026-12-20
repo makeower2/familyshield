@@ -1,0 +1,9 @@
+# Kanály, které vlastník projektu označil jako nevhodné (obraz, zvuk i téma), "takové a podobné".
+# Obsah kanálů NEBYL ověřen (prostředí nemá přístup na YouTube). Názvy jsou jen záloha:
+# po připojení YouTube API se přeloží na ID kanálů (UC...) a blokuje se podle ID.
+version: 1
+channels:
+  - name: vanimani
+  - name: mobyrhimes
+  - name: chris Kids Show
+  - name: SquareWheels TV
