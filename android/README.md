@@ -4,7 +4,7 @@ DNS-only VPN (`VpnService`): do TUN se směruje **jen** virtuální DNS adresa `
 
 ## Sestavení
 ```
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
 export ANDROID_HOME=… ANDROID_NDK_HOME=…/ndk/26.3.11579264
 ./build-native.sh                 # .so do app/src/main/jniLibs/
 (cd ../core-android && cargo build)   # hostitelská knihovna pro JVM test
@@ -15,7 +15,7 @@ Potřebuje Android SDK 34 (`local.properties` s `sdk.dir`).
 ## Co je ověřeno
 - Logika paketů v Rustu (`cd core && cargo test`): IPv4/UDP obálka s kontrolními součty, blokace/přeposlání, zahazování poškozených paketů.
 - JNI rozhraní: JVM test volá skutečnou Rust knihovnu stejnými podpisy jako aplikace.
-- APK se sestaví (arm64-v8a, x86_64).
+- APK se sestaví (arm64-v8a, armeabi-v7a, x86_64).
 
 ## Co NENÍ ověřeno
 - **Aplikace nikdy neběžela na zařízení ani v emulátoru** (sandbox nemá KVM). `VpnService`, směrování, přeposílání DNS, přepínání sítí Wi‑Fi/mobil, notifikace a životní cyklus služby jsou neověřené.
