@@ -96,3 +96,45 @@ async fn missing_key_and_upstream_errors_do_not_leak_the_key() {
     let (app, tok) = hub(Some("k"), "http://127.0.0.1:9".into()).await;
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::BAD_GATEWAY);
 }
+
+fn limited(l: fs_hub::Limits, base: String) -> (Router, String) {
+    let (app, parent) = fs_hub::open_with_limits(":memory:", fs_hub::youtube::YtCfg { key: Some("secret-key".into()), base }, l).unwrap();
+    (fs_hub::router(app), parent.unwrap())
+}
+
+#[tokio::test]
+async fn request_rate_limit_per_token() {
+    let l = fs_hub::Limits { req_per_min: 3, yt_per_token_hour: 100, yt_global_day: 100 };
+    let (app, tok) = limited(l, "http://127.0.0.1:9".into());
+    for _ in 0..3 {
+        assert_eq!(req(&app, "/v1/policy", &tok).await.0, StatusCode::OK);
+    }
+    let r = Request::builder().uri("/v1/policy").header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn youtube_upstream_budget_per_token_and_global_cache_hits_free() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits.clone()).await;
+    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 2, yt_global_day: 100 };
+    let (app, tok) = limited(l, base.clone());
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
+    // cache hits cost nothing, however many
+    for _ in 0..10 {
+        assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
+    }
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO02", &tok).await.0, StatusCode::OK);
+    let before = hits.load(Ordering::SeqCst);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO03", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no upstream call once over budget");
+    // global cap
+    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 100, yt_global_day: 1 };
+    let (app, tok) = limited(l, base);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO02", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
+    // uploads cost 2 units: exceeds a global budget of 1
+    assert_eq!(req(&app, "/v1/youtube/uploads?channel=UCabcdefghijklmnopqrstuv", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
