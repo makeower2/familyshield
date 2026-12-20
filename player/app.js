@@ -29,17 +29,55 @@
   }
   function parseUrl(url) { return call(1, { url: url }); }
   function normName(n) { return call(3, { name: n }).normalized; }
-  function decide(video) {
-    var s = state;
-    var ac = {};
+  function localPolicy() {
+    var s = state, ac = {};
     Object.keys(s.approved_channels).forEach(function (k) { ac[k] = !!s.approved_channels[k].shorts; });
-    return call(2, {
-      policy: {
-        mode: s.settings.mode, shorts: s.settings.shorts, approved_channels: ac,
-        blocked_channels: Object.keys(s.blocked_channels), approved_videos: Object.keys(s.approved_videos),
-        blocked_videos: Object.keys(s.blocked_videos), blocked_channel_names: s.blocked_channel_names
-      },
-      video: video
+    return {
+      mode: s.settings.mode, shorts: s.settings.shorts, approved_channels: ac,
+      blocked_channels: Object.keys(s.blocked_channels), approved_videos: Object.keys(s.approved_videos),
+      blocked_videos: Object.keys(s.blocked_videos), blocked_channel_names: s.blocked_channel_names
+    };
+  }
+  // Bez spojení s Hubem a bez uložené kopie pravidel platí nejpřísnější možnost: nic se automaticky nepřehraje.
+  var STRICT_EMPTY = { mode: 'allowlist', shorts: 'block' };
+  function currentPolicy() { return hubOn() ? (hubPolicy || STRICT_EMPTY) : localPolicy(); }
+  function decide(video) { return call(2, { policy: currentPolicy(), video: video }); }
+
+  // ---------- Hub ----------
+  var hubPolicy = null, hubStatus = '';
+  function hubCfg() { try { return JSON.parse(localStorage.getItem('fs_hub') || 'null'); } catch (e) { return null; } }
+  function hubOn() { var c = hubCfg(); return !!(c && c.url); }
+  function ptoken() { return sessionStorage.getItem('fs_ptoken') || ''; }
+  function hubFetch(method, path, body, token) {
+    var c = hubCfg();
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, 6000);
+    return fetch(c.url.replace(/\/$/, '') + path, {
+      method: method, signal: ctl.signal,
+      headers: Object.assign({ Authorization: 'Bearer ' + token }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (r) {
+      clearTimeout(timer);
+      return r.text().then(function (t) {
+        var j = null; try { j = JSON.parse(t); } catch (e) { /* prázdné tělo */ }
+        if (!r.ok) { var err = new Error('Hub: HTTP ' + r.status + (t && !j ? ' ' + t : '')); err.status = r.status; throw err; }
+        return j;
+      });
+    }, function (e) { clearTimeout(timer); throw e; });
+  }
+  function dev(method, path, body) { var c = hubCfg(); return hubFetch(method, path, body, (c && c.deviceToken) || ''); }
+  function par(method, path, body) { return hubFetch(method, path, body, ptoken()); }
+  function refreshPolicy() {
+    if (!hubOn()) return Promise.resolve();
+    try { var cached = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null'); if (cached) hubPolicy = cached.policy; } catch (e) { /* ignorováno */ }
+    var c = hubCfg();
+    if (!c.deviceToken) { hubStatus = 'Zařízení není spárováno s Hubem (Rodič → Nastavení).'; return Promise.resolve(); }
+    return dev('GET', '/v1/policy').then(function (p) {
+      hubPolicy = p; hubStatus = '';
+      localStorage.setItem('fs_policy_cache', JSON.stringify({ at: Date.now(), policy: p }));
+    }).catch(function (e) {
+      var at = 0; try { at = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null').at; } catch (x) { /* žádná kopie */ }
+      hubStatus = e.status === 401 ? 'Hub odmítl token zařízení.' : (at ? 'Hub není dostupný, platí uložená pravidla z ' + new Date(at).toLocaleString('cs-CZ') + '.' : 'Hub není dostupný a nejsou uložená žádná pravidla – nic se nepřehraje automaticky.');
     });
   }
 
@@ -64,6 +102,7 @@
     });
   }
   function log(entry) {
+    if (hubOn()) { dev('POST', '/v1/history', { media_id: entry.id, title: entry.title, decision: entry.decision, reason: entry.reason }).catch(function () { /* historie je best-effort */ }); return; }
     entry.ts = Date.now();
     state.history.unshift(entry);
     state.history = state.history.slice(0, 200);
@@ -166,6 +205,7 @@
     }
     mount([
       h('h1', {}, ['Videa']),
+      hubOn() && hubStatus ? notice('block', hubStatus) : h('span'),
       h('div', { class: 'row' }, [input, h('button', { class: 'primary', onclick: go, id: 'gobtn' }, ['Zkontrolovat'])]),
       out,
       h('h2', {}, ['Schválená videa']),
@@ -183,8 +223,15 @@
     }
     out.appendChild(notice('', 'Tohle video musí schválit rodič. ' + why(d)));
     out.appendChild(h('button', { class: 'primary', onclick: function () {
-      if (!state.queue.some(function (q) { return q.id === p.id; })) state.queue.push({ id: p.id, kind: p.kind, title: title, channel_id: r.meta ? r.meta.channel_id : '', channel_title: r.meta ? r.meta.channel_title : '', at: Date.now() });
-      save(); out.textContent = ''; out.appendChild(notice('ok', 'Žádost odeslána rodiči.'));
+      var item = { id: p.id, kind: p.kind, title: title, channel_id: r.meta ? r.meta.channel_id : '', channel_title: r.meta ? r.meta.channel_title : '', at: Date.now() };
+      var done = function () { out.textContent = ''; out.appendChild(notice('ok', 'Žádost odeslána rodiči.')); };
+      if (hubOn()) {
+        dev('POST', '/v1/approvals', { media_id: item.id, kind: item.kind, title: item.title, channel_id: item.channel_id, channel_title: item.channel_title })
+          .then(done, function (e) { out.textContent = ''; out.appendChild(notice('block', 'Žádost se nepodařilo odeslat: ' + e.message)); });
+        return;
+      }
+      if (!state.queue.some(function (q) { return q.id === p.id; })) state.queue.push(item);
+      save(); done();
     } }, ['Požádat o schválení']));
   }
   function card(m) {
@@ -195,8 +242,9 @@
     ]);
   }
   function renderFeed(grid) {
-    var ids = Object.keys(state.approved_videos);
-    var chans = Object.keys(state.approved_channels);
+    var pol = currentPolicy();
+    var ids = Array.isArray(pol.approved_videos) ? pol.approved_videos.slice() : [];
+    var chans = Object.keys(pol.approved_channels || {});
     var all = ids.slice();
     Promise.all(chans.map(function (c) { return uploads(c).catch(function () { return []; }); })).then(function (lists) {
       lists.forEach(function (l) { l.forEach(function (id) { if (all.indexOf(id) < 0) all.push(id); }); });
@@ -254,6 +302,7 @@
   var unlockedUntil = 0, fails = 0, lockUntil = 0;
   function viewParent(tab) {
     setNav('parent');
+    if (hubOn()) return viewParentHub(tab);
     if (!state.pin) return setPinView();
     if (Date.now() > unlockedUntil) return unlockView();
     unlockedUntil = Date.now() + 5 * 60e3;
@@ -271,7 +320,7 @@
       if (!/^\d{6,12}$/.test(a.value)) { msg.textContent = ''; msg.appendChild(notice('block', 'PIN musí mít 6–12 číslic.')); return; }
       var salt = btoa(String.fromCharCode.apply(null, crypto.getRandomValues(new Uint8Array(16))));
       hashPin(a.value, salt).then(function (hh) { state.pin = { salt: salt, hash: hh }; save(); unlockedUntil = Date.now() + 5 * 60e3; viewParent(); });
-    } }, ['Uložit'])]), msg]);
+    } }, ['Uložit'])]), msg, h('p', {}, [h('a', { href: '#/hub' }, ['Místo PINu použít Hub (doporučeno)'])])]);
   }
   function unlockView() {
     var a = h('input', { type: 'password', inputmode: 'numeric', placeholder: 'PIN', 'aria-label': 'PIN', id: 'pin' });
@@ -347,13 +396,111 @@
       h('p', {}, ['Režim: ']), mode, h('p', {}, ['Shorts: ']), shorts,
       h('p', { class: 'notice' }, ['Klíč API je v prototypu uložen v tomto prohlížeči. V hotovém systému bude uložen jen na Hubu.']), key,
       h('p', {}, [btn('Uložit', 'primary', function () { state.settings.mode = mode.value; state.settings.shorts = shorts.value; state.settings.apiKey = key.value.trim(); save(); viewParent('settings'); })]),
-      h('p', { class: 'muted' }, ['Označení „pro děti“ od autora videa se nikdy nepočítá jako záruka bezpečí.'])
+      h('p', { class: 'muted' }, ['Označení „pro děti“ od autora videa se nikdy nepočítá jako záruka bezpečí.']),
+      h('h2', {}, ['Hub']),
+      h('p', { class: 'muted' }, ['Hub drží pravidla mimo toto zařízení, takže je dítě nemůže změnit.']),
+      h('p', {}, [btn('Připojit k Hubu…', '', function () { hubLoginView(); })])
     ]));
+  }
+
+
+  // ---------- rodič přes Hub ----------
+  function hubLoginView(msgText) {
+    var c = hubCfg() || {};
+    var url = h('input', { type: 'url', placeholder: 'Adresa Hubu, např. http://192.168.1.10:8787', id: 'huburl', value: c.url || '' });
+    var tok = h('input', { type: 'password', placeholder: 'Rodičovský token', id: 'ptoken', 'aria-label': 'Rodičovský token' });
+    var msg = h('div'); if (msgText) msg.appendChild(notice('block', msgText));
+    mount([h('h1', {}, ['Přihlášení rodiče k Hubu']), h('p', { class: 'muted' }, ['Token se drží jen v této záložce a po zavření zmizí.']),
+      h('div', { class: 'row' }, [url]), h('div', { class: 'row' }, [tok, h('button', { class: 'primary', id: 'hublogin', onclick: function () {
+        var cfg = hubCfg() || {}; cfg.url = url.value.trim(); localStorage.setItem('fs_hub', JSON.stringify(cfg));
+        sessionStorage.setItem('fs_ptoken', tok.value.trim());
+        par('GET', '/v1/rules').then(function () { viewParentHub('queue'); }, function (e) {
+          sessionStorage.removeItem('fs_ptoken'); msg.textContent = '';
+          msg.appendChild(notice('block', e.status === 401 || e.status === 403 ? 'Token není platný.' : 'Hub se nepodařilo zastihnout: ' + e.message));
+          if (!cfg.deviceToken) localStorage.removeItem('fs_hub');
+        });
+      } }, ['Přihlásit'])]), msg, h('p', {}, [h('a', { href: '#/' }, ['← Zpět'])])]);
+  }
+  function viewParentHub(tab) {
+    setNav('parent');
+    if (!ptoken()) return hubLoginView();
+    tab = tab || 'queue';
+    var tabs = [['queue', 'Žádosti'], ['lists', 'Pravidla'], ['history', 'Historie'], ['settings', 'Nastavení']];
+    var body = h('div');
+    mount([h('h1', {}, ['Rodič (Hub)']), h('div', { class: 'tabs' }, tabs.map(function (t) { return h('button', { class: tab === t[0] ? 'on' : '', onclick: function () { viewParentHub(t[0]); } }, [t[1]]); })), body]);
+    var fail = function (e) { if (e.status === 401 || e.status === 403) { sessionStorage.removeItem('fs_ptoken'); return hubLoginView('Přihlášení vypršelo.'); } body.appendChild(notice('block', e.message)); };
+    ({ queue: hQueue, lists: hLists, history: hHistory, settings: hSettings }[tab])(body, fail);
+  }
+  function hQueue(body, fail) {
+    par('GET', '/v1/approvals').then(function (list) {
+      if (!list.length) { body.appendChild(h('p', { class: 'muted' }, ['Žádné čekající žádosti.'])); return; }
+      var t = h('table');
+      list.forEach(function (q) {
+        function d(x) { return function () { par('POST', '/v1/approvals/' + q.id + '/decision', { decision: x }).then(function () { viewParentHub('queue'); }, fail); }; }
+        t.appendChild(row([
+          h('div', {}, [h('strong', {}, [q.title || q.media_id]), h('div', { class: 'muted' }, [(q.channel_title || 'neznámý kanál') + ' · ' + q.media_id])]),
+          h('div', { class: 'row' }, [btn('Schválit video', 'good', d('approve_video')), q.channel_id ? btn('Schválit kanál', 'good', d('approve_channel')) : '',
+            btn('Zamítnout', '', d('deny')), btn('Zakázat video', 'bad', d('block_video')), q.channel_id ? btn('Zakázat kanál', 'bad', d('block_channel')) : ''])]));
+      });
+      body.appendChild(t);
+    }, fail);
+  }
+  function hLists(body, fail) {
+    var url = h('input', { placeholder: 'Odkaz na video', id: 'adminurl' }), chan = h('input', { placeholder: 'Název kanálu k zákazu', id: 'adminchan' }), msg = h('div');
+    function addRule(rule) { par('POST', '/v1/rules', rule).then(function () { viewParentHub('lists'); }, fail); }
+    function act(action) { var p = parseUrl(url.value); if (p.error) { msg.textContent = ''; msg.appendChild(notice('block', 'Neplatný odkaz.')); return; } addRule({ kind: 'video', value: p.id, action: action }); }
+    body.appendChild(h('div', { class: 'row' }, [url, btn('Schválit video', 'good', function () { act('allow'); }), btn('Zakázat video', 'bad', function () { act('block'); })]));
+    body.appendChild(h('div', { class: 'row' }, [chan, btn('Zakázat název', 'bad', function () { if (chan.value.trim()) addRule({ kind: 'channel_name', value: chan.value.trim(), action: 'block' }); })]));
+    body.appendChild(h('p', {}, [btn('Nahrát počáteční seznam zakázaných', '', function () {
+      fetch('seed.json').then(function (r) { return r.json(); }).then(function (j) {
+        return Promise.all(j.blocked_videos.map(function (v) { return par('POST', '/v1/rules', { kind: 'video', value: v, action: 'block' }); })
+          .concat(j.blocked_channel_names.map(function (n) { return par('POST', '/v1/rules', { kind: 'channel_name', value: n, action: 'block' }); })));
+      }).then(function () { viewParentHub('lists'); }, fail);
+    })]));
+    body.appendChild(msg);
+    par('GET', '/v1/rules').then(function (rules) {
+      var t = h('table');
+      rules.forEach(function (r) {
+        t.appendChild(row([r.kind, r.value + (r.kind === 'channel' && r.action === 'allow' ? (r.shorts ? ' (Shorts povoleny)' : '') : ''),
+          h('span', { class: 'badge ' + (r.action === 'allow' ? 'ok' : 'no') }, [r.action === 'allow' ? 'schváleno' : 'zakázáno']),
+          btn('Odebrat', '', function () { par('DELETE', '/v1/rules/' + r.id).then(function () { viewParentHub('lists'); }, fail); })]));
+      });
+      body.appendChild(t);
+    }, fail);
+  }
+  function hHistory(body, fail) {
+    par('GET', '/v1/history').then(function (list) {
+      if (!list.length) { body.appendChild(h('p', { class: 'muted' }, ['Zatím žádné záznamy.'])); return; }
+      var t = h('table');
+      list.forEach(function (e) { t.appendChild(row([new Date(e.ts * 1000).toLocaleString('cs-CZ'), e.title || e.media_id || '', h('span', { class: 'badge ' + (e.decision === 'play' ? 'ok' : 'no') }, [e.decision === 'play' ? 'přehráno' : e.decision === 'block' ? 'zablokováno' : 'čeká']), why({ reason: e.reason })])); });
+      body.appendChild(t);
+    }, fail);
+  }
+  function hSettings(body, fail) {
+    var mode = h('select', { id: 'hmode' }, [h('option', { value: 'allowlist' }, ['Jen schválené (doporučeno pro mladší děti)']), h('option', { value: 'filtered' }, ['Filtrováno (neznámé se ptá rodiče)'])]);
+    var shorts = h('select', { id: 'hshorts' }, [h('option', { value: 'block' }, ['Shorts vypnuté']), h('option', { value: 'approved_only' }, ['Shorts jen u schválených kanálů']), h('option', { value: 'allow' }, ['Shorts povolené (filtrované)'])]);
+    var key = h('input', { type: 'password', placeholder: 'Klíč YouTube Data API v3', id: 'apikey', value: state.settings.apiKey });
+    var c = hubCfg(), out = h('div');
+    par('GET', '/v1/policy').then(function (p) { mode.value = p.mode; shorts.value = p.shorts; }, fail);
+    body.appendChild(h('div', {}, [h('p', {}, ['Režim:']), mode, h('p', {}, ['Shorts:']), shorts,
+      h('p', {}, [btn('Uložit pravidla', 'primary', function () { par('PUT', '/v1/settings', { mode: mode.value, shorts: shorts.value }).then(function () { viewParentHub('settings'); }, fail); })]),
+      h('h2', {}, ['Toto zařízení']),
+      h('p', { class: 'muted' }, [c.deviceToken ? 'Zařízení je spárované s Hubem.' : 'Zařízení zatím není spárované – bez toho se nic automaticky nepřehraje.']),
+      h('p', {}, [btn(c.deviceToken ? 'Spárovat znovu' : 'Spárovat toto zařízení', 'primary', function () {
+        var name = (window.prompt && window.prompt('Název zařízení', 'Televize')) || 'Zařízení';
+        par('POST', '/v1/devices', { name: name }).then(function (j) { var cfg = hubCfg(); cfg.deviceToken = j.token; localStorage.setItem('fs_hub', JSON.stringify(cfg)); viewParentHub('settings'); }, fail);
+      }), ' ', btn('Odpojit od Hubu', 'bad', function () { localStorage.removeItem('fs_hub'); localStorage.removeItem('fs_policy_cache'); sessionStorage.removeItem('fs_ptoken'); hubPolicy = null; location.hash = '#/'; location.reload(); })]),
+      h('h2', {}, ['Klíč YouTube API']),
+      h('p', { class: 'notice' }, ['Zatím se drží v prohlížeči tohoto zařízení. Dotazy na API přes Hub přijdou později.']), key,
+      h('p', {}, [btn('Uložit klíč', '', function () { state.settings.apiKey = key.value.trim(); save(); out.textContent = ''; out.appendChild(notice('ok', 'Klíč uložen.')); })]), out,
+      h('p', {}, [btn('Odhlásit rodiče', '', function () { sessionStorage.removeItem('fs_ptoken'); location.hash = '#/'; })])]));
   }
 
   // ---------- router ----------
   function route() {
     var hash = location.hash || '#/';
+    if (hubOn() && !window.__fsFresh) { return refreshPolicy().then(function () { window.__fsFresh = true; try { route(); } finally { window.__fsFresh = false; } }); }
+    if (hash === '#/hub') return hubLoginView();
     var m = /^#\/watch\/([A-Za-z0-9_-]{11})(\?s=1)?$/.exec(hash);
     if (m) return viewWatch(m[1], !!m[2]);
     if (hash.indexOf('#/parent') === 0) return viewParent();
@@ -362,5 +509,5 @@
   window.addEventListener('hashchange', route);
   window.__fs = { decide: function (v) { return decide(v); }, state: function () { return state; } }; // pro testy
   load();
-  loadCore().then(seed).then(route).catch(function (e) { mount([notice('block', 'Nepodařilo se spustit: ' + e.message)]); });
+  loadCore().then(function () { return hubOn() ? null : seed(); }).then(route).catch(function (e) { mount([notice('block', 'Nepodařilo se spustit: ' + e.message)]); });
 })();

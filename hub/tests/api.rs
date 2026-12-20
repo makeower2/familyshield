@@ -125,3 +125,17 @@ async fn rules_delete_history_and_persistence() {
     assert_eq!(h[0]["decision"], "block");
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn cors_allows_only_configured_origin() {
+    let (app, _) = fs_hub::open(":memory:").unwrap();
+    let router = fs_hub::router_cors(app, "http://player.local:8000");
+    let pre = |origin: &str| Request::builder().method("OPTIONS").uri("/v1/policy").header("origin", origin)
+        .header("access-control-request-method", "GET").header("access-control-request-headers", "authorization")
+        .body(Body::empty()).unwrap();
+    let ok = router.clone().oneshot(pre("http://player.local:8000")).await.unwrap();
+    assert_eq!(ok.headers().get("access-control-allow-origin").unwrap(), "http://player.local:8000");
+    let other = router.oneshot(pre("http://evil.example")).await.unwrap();
+    assert_eq!(other.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some("http://player.local:8000"));
+    // browsers compare the returned origin with their own: a different page origin will not match, so it is refused.
+}

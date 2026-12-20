@@ -73,6 +73,19 @@ pub fn open(path: &str) -> rusqlite::Result<(S, Option<String>)> {
     Ok((Arc::new(App { db: Mutex::new(c) }), first))
 }
 
+/// Same as `router` but allows browser requests from exactly one origin (e.g. the player's address).
+pub fn router_cors(app: S, origin: &str) -> Router {
+    use axum::http::{HeaderValue, Method};
+    use tower_http::cors::CorsLayer;
+    let o = HeaderValue::from_str(origin).expect("valid origin header value");
+    router(app).layer(
+        CorsLayer::new()
+            .allow_origin(o)
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+    )
+}
+
 pub fn router(app: S) -> Router {
     Router::new()
         .route("/v1/policy", get(get_policy))
