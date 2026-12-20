@@ -8,10 +8,11 @@ Hybridní ochrana rodiny: blokování reklam a trackerů (DNS), rodičovská kon
 |---|---|---|
 | `core/` | `fs-core` (Rust): DNS parser, matcher, blocklisty, politika, pravidla pro videa, ověření podpisů | 26 testů prochází |
 | `core-wasm/` | most na jádro pro web/TV (WASM) | 2 testy |
+| `hub/` | Hub v0 (Rust, SQLite, REST): politika, pravidla, schvalování, historie, role rodič/zařízení | 4 integrační testy; bez TLS |
 | `player/` | webový přehrávač (PWA) + E2E test s mock daty | skutečné přehrávání z YouTube neověřeno |
 | `docs/` | technická analýza, omezení platforem | k schválení |
 
-Neexistuje: Hub, klasifikátor obsahu, Android agent, Samsung Tizen aplikace.
+Neexistuje: dashboard nad Hubem, TLS a podpisy zařízení v Hubu, klasifikátor obsahu, Android agent, Samsung Tizen aplikace.
 
 Test jádra: `cd core && cargo test`. Spuštění přehrávače: viz [`player/README.md`](player/README.md).
 

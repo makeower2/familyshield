@@ -1,0 +1,399 @@
+//! FamilyShield Hub v0. Two roles: `parent` (everything) and `device` (read policy, ask for approval,
+//! report history). Tokens are random 256-bit values, stored only as SHA-256 hashes.
+//! NOT YET: TLS (run behind localhost/WireGuard/reverse proxy), device-key signatures, rate limiting.
+use axum::{
+    body::Body,
+    extract::{Path, Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::Response,
+    routing::{delete, get, post, put},
+    Extension, Json, Router,
+};
+use fs_core::media::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+
+pub struct App {
+    db: Mutex<Connection>,
+}
+type S = Arc<App>;
+type R = Result<Json<Value>, (StatusCode, String)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Parent,
+    Device,
+}
+
+fn e500<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn bad(m: &str) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, m.to_string())
+}
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+fn sha(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+pub fn new_token() -> String {
+    let mut b = [0u8; 32];
+    getrandom::getrandom(&mut b).expect("os randomness");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL,
+  action TEXT NOT NULL, shorts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(kind,value));
+CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, kind TEXT, title TEXT,
+  channel_id TEXT, channel_title TEXT, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, decided_at INTEGER);
+CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, media_id TEXT, title TEXT, decision TEXT, reason TEXT);
+";
+
+/// Opens the DB, creates schema/defaults. Returns the app and, on first run, the new parent token.
+pub fn open(path: &str) -> rusqlite::Result<(S, Option<String>)> {
+    let c = if path == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    c.execute_batch(SCHEMA)?;
+    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('mode','allowlist'),('shorts','block'),('rev','1')", [])?;
+    let have: i64 = c.query_row("SELECT COUNT(*) FROM tokens WHERE role='parent'", [], |r| r.get(0))?;
+    let mut first = None;
+    if have == 0 {
+        let t = new_token();
+        c.execute("INSERT INTO tokens VALUES(?1,'parent','initial',?2)", params![sha(&t), now()])?;
+        first = Some(t);
+    }
+    Ok((Arc::new(App { db: Mutex::new(c) }), first))
+}
+
+pub fn router(app: S) -> Router {
+    Router::new()
+        .route("/v1/policy", get(get_policy))
+        .route("/v1/settings", put(put_settings))
+        .route("/v1/rules", get(list_rules).post(add_rule))
+        .route("/v1/rules/:id", delete(del_rule))
+        .route("/v1/devices", post(add_device))
+        .route("/v1/decide", post(decide))
+        .route("/v1/approvals", get(list_approvals).post(ask_approval))
+        .route("/v1/approvals/:id/decision", post(decide_approval))
+        .route("/v1/history", get(get_history).post(add_history))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(app)
+}
+
+async fn auth(State(app): State<S>, mut req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
+    let tok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .to_string();
+    let role: Option<String> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT role FROM tokens WHERE hash=?1", [sha(&tok)], |r| r.get(0))
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let role = match role.as_deref() {
+        Some("parent") => Role::Parent,
+        Some("device") => Role::Device,
+        _ => return Err(StatusCode::UNAUTHORIZED),
+    };
+    req.extensions_mut().insert(role);
+    Ok(next.run(req).await)
+}
+
+fn parent_only(r: Role) -> Result<(), (StatusCode, String)> {
+    if r == Role::Parent { Ok(()) } else { Err((StatusCode::FORBIDDEN, "parent only".into())) }
+}
+
+fn bump_rev(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='rev'", []).map(|_| ())
+}
+fn setting(c: &Connection, k: &str) -> rusqlite::Result<String> {
+    c.query_row("SELECT value FROM settings WHERE key=?1", [k], |r| r.get(0))
+}
+
+fn build_policy(c: &Connection) -> rusqlite::Result<(MediaPolicy, Value)> {
+    let mode = setting(c, "mode")?;
+    let shorts = setting(c, "shorts")?;
+    let rev: i64 = setting(c, "rev")?.parse().unwrap_or(1);
+    let mut p = MediaPolicy::new(
+        if mode == "filtered" { Mode::Filtered } else { Mode::AllowlistOnly },
+        match shorts.as_str() {
+            "approved_only" => ShortsPolicy::ApprovedOnly,
+            "allow" => ShortsPolicy::AllowFiltered,
+            _ => ShortsPolicy::Block,
+        },
+    );
+    let mut st = c.prepare("SELECT kind,value,action,shorts FROM rules")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?;
+    let (mut ac, mut bc, mut av, mut bv, mut bn) = (serde_json::Map::new(), vec![], vec![], vec![], vec![]);
+    for row in rows {
+        let (kind, value, action, sh) = row?;
+        match (kind.as_str(), action.as_str()) {
+            ("channel", "allow") => {
+                p.approved_channels.insert(value.clone(), sh != 0);
+                ac.insert(value, json!(sh != 0));
+            }
+            ("channel", "block") => {
+                p.blocked_channels.insert(value.clone());
+                bc.push(value);
+            }
+            ("video", "allow") => {
+                p.approved_videos.insert(value.clone());
+                av.push(value);
+            }
+            ("video", "block") => {
+                p.blocked_videos.insert(value.clone());
+                bv.push(value);
+            }
+            ("channel_name", "block") => {
+                p.blocked_channel_names.insert(normalize_channel_name(&value));
+                bn.push(value);
+            }
+            _ => {}
+        }
+    }
+    let doc = json!({"rev":rev,"mode":mode,"shorts":shorts,"approved_channels":ac,"blocked_channels":bc,
+        "approved_videos":av,"blocked_videos":bv,"blocked_channel_names":bn});
+    Ok((p, doc))
+}
+
+async fn get_policy(State(a): State<S>) -> R {
+    let c = a.db.lock().unwrap();
+    Ok(Json(build_policy(&c).map_err(e500)?.1))
+}
+
+#[derive(Deserialize)]
+struct SettingsIn {
+    mode: Option<String>,
+    shorts: Option<String>,
+}
+async fn put_settings(State(a): State<S>, Extension(r): Extension<Role>, Json(i): Json<SettingsIn>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    if let Some(m) = i.mode {
+        if m != "allowlist" && m != "filtered" {
+            return Err(bad("mode must be allowlist|filtered"));
+        }
+        c.execute("UPDATE settings SET value=?1 WHERE key='mode'", [m]).map_err(e500)?;
+    }
+    if let Some(s) = i.shorts {
+        if !["block", "approved_only", "allow"].contains(&s.as_str()) {
+            return Err(bad("shorts must be block|approved_only|allow"));
+        }
+        c.execute("UPDATE settings SET value=?1 WHERE key='shorts'", [s]).map_err(e500)?;
+    }
+    bump_rev(&c).map_err(e500)?;
+    Ok(Json(build_policy(&c).map_err(e500)?.1))
+}
+
+#[derive(Deserialize)]
+struct RuleIn {
+    kind: String,
+    value: String,
+    action: String,
+    #[serde(default)]
+    shorts: bool,
+}
+fn put_rule(c: &Connection, i: &RuleIn) -> Result<(), (StatusCode, String)> {
+    let ok_kind = ["video", "channel", "channel_name"].contains(&i.kind.as_str());
+    if !ok_kind || !["allow", "block"].contains(&i.action.as_str()) || i.value.trim().is_empty() || i.value.len() > 200 {
+        return Err(bad("invalid rule"));
+    }
+    if i.kind == "channel_name" && i.action == "allow" {
+        return Err(bad("channel_name supports block only"));
+    }
+    if i.kind == "video" && parse_valid_video_id(&i.value).is_none() {
+        return Err(bad("video value must be an 11-char YouTube id"));
+    }
+    c.execute(
+        "INSERT INTO rules(kind,value,action,shorts,created_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(kind,value) DO UPDATE SET action=excluded.action, shorts=excluded.shorts",
+        params![i.kind, i.value.trim(), i.action, i.shorts as i64, now()],
+    )
+    .map_err(e500)?;
+    bump_rev(c).map_err(e500)
+}
+fn parse_valid_video_id(s: &str) -> Option<()> {
+    parse_youtube_url(&format!("https://youtu.be/{s}")).map(|_| ())
+}
+async fn add_rule(State(a): State<S>, Extension(r): Extension<Role>, Json(i): Json<RuleIn>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    put_rule(&c, &i)?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn list_rules(State(a): State<S>, Extension(r): Extension<Role>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let mut st = c.prepare("SELECT id,kind,value,action,shorts FROM rules ORDER BY id").map_err(e500)?;
+    let v: Vec<Value> = st
+        .query_map([], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"value":r.get::<_,String>(2)?,"action":r.get::<_,String>(3)?,"shorts":r.get::<_,i64>(4)? != 0})))
+        .map_err(e500)?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!(v)))
+}
+async fn del_rule(State(a): State<S>, Extension(r): Extension<Role>, Path(id): Path<i64>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let n = c.execute("DELETE FROM rules WHERE id=?1", [id]).map_err(e500)?;
+    if n == 0 {
+        return Err((StatusCode::NOT_FOUND, "no such rule".into()));
+    }
+    bump_rev(&c).map_err(e500)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct DeviceIn {
+    name: String,
+}
+/// Returns the new device token ONCE; only its hash is stored.
+async fn add_device(State(a): State<S>, Extension(r): Extension<Role>, Json(i): Json<DeviceIn>) -> R {
+    parent_only(r)?;
+    if i.name.trim().is_empty() || i.name.len() > 80 {
+        return Err(bad("name required"));
+    }
+    let t = new_token();
+    a.db.lock().unwrap().execute("INSERT INTO tokens VALUES(?1,'device',?2,?3)", params![sha(&t), i.name.trim(), now()]).map_err(e500)?;
+    Ok(Json(json!({"token":t})))
+}
+
+#[derive(Deserialize)]
+struct VideoIn {
+    id: String,
+    #[serde(default)]
+    channel_id: String,
+    channel_title: Option<String>,
+    #[serde(default)]
+    is_short: bool,
+}
+#[derive(Deserialize)]
+struct DecideIn {
+    video: VideoIn,
+}
+fn decision_json(d: Decision) -> Value {
+    match d {
+        Decision::Play => json!({"decision":"play"}),
+        Decision::AskParent(r) => json!({"decision":"ask","reason":r}),
+        Decision::Block(r) => json!({"decision":"block","reason":r}),
+    }
+}
+/// Authoritative decision. Verdict is always "not classified" until the classifier exists;
+/// the uploader's "made for kids" flag is deliberately not accepted as input.
+async fn decide(State(a): State<S>, Json(i): Json<DecideIn>) -> R {
+    let c = a.db.lock().unwrap();
+    let (p, _) = build_policy(&c).map_err(e500)?;
+    let v = VideoInfo { id: i.video.id, channel_id: i.video.channel_id, channel_title: i.video.channel_title, is_short: i.video.is_short, verdict: None };
+    Ok(Json(decision_json(p.decide(&v))))
+}
+
+#[derive(Deserialize)]
+struct AskIn {
+    media_id: String,
+    kind: Option<String>,
+    title: Option<String>,
+    channel_id: Option<String>,
+    channel_title: Option<String>,
+}
+async fn ask_approval(State(a): State<S>, Json(i): Json<AskIn>) -> R {
+    if parse_valid_video_id(&i.media_id).is_none() {
+        return Err(bad("media_id must be a YouTube video id"));
+    }
+    let c = a.db.lock().unwrap();
+    let dup: Option<i64> = c.query_row("SELECT id FROM approvals WHERE media_id=?1 AND status='pending'", [&i.media_id], |r| r.get(0)).optional().map_err(e500)?;
+    if let Some(id) = dup {
+        return Ok(Json(json!({"id":id,"duplicate":true})));
+    }
+    c.execute(
+        "INSERT INTO approvals(media_id,kind,title,channel_id,channel_title,requested_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![i.media_id, i.kind, i.title, i.channel_id, i.channel_title, now()],
+    )
+    .map_err(e500)?;
+    Ok(Json(json!({"id":c.last_insert_rowid()})))
+}
+#[derive(Deserialize)]
+struct StatusQ {
+    status: Option<String>,
+}
+async fn list_approvals(State(a): State<S>, Extension(r): Extension<Role>, Query(q): Query<StatusQ>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let st = q.status.unwrap_or_else(|| "pending".into());
+    let mut s = c.prepare("SELECT id,media_id,kind,title,channel_id,channel_title,status,requested_at FROM approvals WHERE status=?1 ORDER BY id").map_err(e500)?;
+    let v: Vec<Value> = s
+        .query_map([st], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"media_id":r.get::<_,String>(1)?,"kind":r.get::<_,Option<String>>(2)?,"title":r.get::<_,Option<String>>(3)?,
+            "channel_id":r.get::<_,Option<String>>(4)?,"channel_title":r.get::<_,Option<String>>(5)?,"status":r.get::<_,String>(6)?,"requested_at":r.get::<_,i64>(7)?})))
+        .map_err(e500)?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!(v)))
+}
+#[derive(Deserialize)]
+struct DecisionIn {
+    decision: String,
+}
+async fn decide_approval(State(a): State<S>, Extension(r): Extension<Role>, Path(id): Path<i64>, Json(i): Json<DecisionIn>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let row: Option<(String, Option<String>, String)> = c
+        .query_row("SELECT media_id,channel_id,status FROM approvals WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(e500)?;
+    let (media, chan, status) = row.ok_or((StatusCode::NOT_FOUND, "no such approval".into()))?;
+    if status != "pending" {
+        return Err((StatusCode::CONFLICT, "already decided".into()));
+    }
+    let rule = |kind: &str, value: String, action: &str| RuleIn { kind: kind.into(), value, action: action.into(), shorts: false };
+    match i.decision.as_str() {
+        "approve_video" => put_rule(&c, &rule("video", media, "allow"))?,
+        "block_video" => put_rule(&c, &rule("video", media, "block"))?,
+        "approve_channel" | "block_channel" => {
+            let ch = chan.filter(|s| !s.is_empty()).ok_or_else(|| bad("request has no channel id"))?;
+            put_rule(&c, &rule("channel", ch, if i.decision == "approve_channel" { "allow" } else { "block" }))?
+        }
+        "deny" => {}
+        _ => return Err(bad("unknown decision")),
+    }
+    c.execute("UPDATE approvals SET status=?1, decided_at=?2 WHERE id=?3", params![i.decision, now(), id]).map_err(e500)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct HistIn {
+    media_id: Option<String>,
+    title: Option<String>,
+    decision: String,
+    reason: Option<String>,
+}
+async fn add_history(State(a): State<S>, Json(i): Json<HistIn>) -> R {
+    let c = a.db.lock().unwrap();
+    c.execute("INSERT INTO history(ts,media_id,title,decision,reason) VALUES(?1,?2,?3,?4,?5)", params![now(), i.media_id, i.title, i.decision, i.reason]).map_err(e500)?;
+    // bounded retention: keep newest 5000 rows
+    c.execute("DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - 5000", []).map_err(e500)?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn get_history(State(a): State<S>, Extension(r): Extension<Role>) -> R {
+    parent_only(r)?;
+    let c = a.db.lock().unwrap();
+    let mut s = c.prepare("SELECT ts,media_id,title,decision,reason FROM history ORDER BY id DESC LIMIT 200").map_err(e500)?;
+    let v: Vec<Value> = s
+        .query_map([], |r| Ok(json!({"ts":r.get::<_,i64>(0)?,"media_id":r.get::<_,Option<String>>(1)?,"title":r.get::<_,Option<String>>(2)?,"decision":r.get::<_,String>(3)?,"reason":r.get::<_,Option<String>>(4)?})))
+        .map_err(e500)?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!(v)))
+}
