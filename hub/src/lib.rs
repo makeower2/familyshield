@@ -1,6 +1,8 @@
 //! FamilyShield Hub v0. Two roles: `parent` (everything) and `device` (read policy, ask for approval,
 //! report history). Tokens are random 256-bit values, stored only as SHA-256 hashes.
-//! NOT YET: TLS (run behind localhost/WireGuard/reverse proxy), device-key signatures, rate limiting.
+//! Rate limits (fixed windows, in memory, per token): general requests/min and YouTube upstream calls/hour,
+//! plus one global daily cap on upstream calls so no device can drain the API quota. Cache hits are free.
+//! NOT YET: device-key signatures; limits reset on restart.
 use axum::{
     body::Body,
     extract::{Path, Query, Request, State},
@@ -18,11 +20,74 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// Rate limits. YouTube Data API default quota is 10 000 units/day; each upstream call costs 1 unit.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Authenticated requests per token per minute.
+    pub req_per_min: u32,
+    /// Upstream YouTube calls per token per hour (cache misses only).
+    pub yt_per_token_hour: u32,
+    /// Upstream YouTube calls for the whole hub per day.
+    pub yt_global_day: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { req_per_min: 120, yt_per_token_hour: 60, yt_global_day: 3000 }
+    }
+}
+impl Limits {
+    /// Optional overrides: FS_LIMIT_REQ_PER_MIN, FS_LIMIT_YT_PER_TOKEN_HOUR, FS_LIMIT_YT_GLOBAL_DAY.
+    pub fn from_env() -> Self {
+        let g = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let d = Limits::default();
+        Limits {
+            req_per_min: g("FS_LIMIT_REQ_PER_MIN", d.req_per_min),
+            yt_per_token_hour: g("FS_LIMIT_YT_PER_TOKEN_HOUR", d.yt_per_token_hour),
+            yt_global_day: g("FS_LIMIT_YT_GLOBAL_DAY", d.yt_global_day),
+        }
+    }
+}
 
 pub struct App {
     db: Mutex<Connection>,
     yt: youtube::YtCfg,
+    limits: Limits,
+    windows: Mutex<HashMap<String, (i64, u32)>>,
+}
+
+/// Identifies the authenticated token (hash) for per-token limits.
+#[derive(Clone)]
+pub struct Caller(String);
+
+impl App {
+    /// Fixed-window counter: consumes `cost` units of `limit` per `period` seconds, or returns seconds to wait.
+    fn take(&self, key: String, cost: u32, limit: u32, period: i64) -> Result<(), i64> {
+        let t = now();
+        let mut w = self.windows.lock().unwrap();
+        if w.len() > 10_000 {
+            w.retain(|_, (start, _)| t - *start < 86_400);
+        }
+        let e = w.entry(key).or_insert((t, 0));
+        if t - e.0 >= period {
+            *e = (t, 0);
+        }
+        if e.1.saturating_add(cost) > limit {
+            return Err((e.0 + period - t).max(1));
+        }
+        e.1 += cost;
+        Ok(())
+    }
+    /// Reserve upstream YouTube calls for this caller; 429 with Retry-After when over budget.
+    fn yt_budget(&self, who: &Caller, cost: u32) -> Result<(), (StatusCode, String)> {
+        let l = self.limits;
+        let over = |s: i64, what: &str| (StatusCode::TOO_MANY_REQUESTS, format!("{what}; retry after {s}s"));
+        self.take("ytg".to_string(), 0, l.yt_global_day, 86_400).map_err(|s| over(s, "hub YouTube daily budget used up"))?;
+        self.take(format!("yt:{}", who.0), cost, l.yt_per_token_hour, 3_600).map_err(|s| over(s, "YouTube lookup limit for this token reached"))?;
+        self.take("ytg".to_string(), cost, l.yt_global_day, 86_400).map_err(|s| over(s, "hub YouTube daily budget used up"))
+    }
 }
 type S = Arc<App>;
 type R = Result<Json<Value>, (StatusCode, String)>;
@@ -69,6 +134,10 @@ pub fn open(path: &str) -> rusqlite::Result<(S, Option<String>)> {
 }
 
 pub fn open_with(path: &str, yt: youtube::YtCfg) -> rusqlite::Result<(S, Option<String>)> {
+    open_with_limits(path, yt, Limits::from_env())
+}
+
+pub fn open_with_limits(path: &str, yt: youtube::YtCfg, limits: Limits) -> rusqlite::Result<(S, Option<String>)> {
     let c = if path == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     c.execute_batch(SCHEMA)?;
@@ -80,7 +149,7 @@ pub fn open_with(path: &str, yt: youtube::YtCfg) -> rusqlite::Result<(S, Option<
         c.execute("INSERT INTO tokens VALUES(?1,'parent','initial',?2)", params![sha(&t), now()])?;
         first = Some(t);
     }
-    Ok((Arc::new(App { db: Mutex::new(c), yt }), first))
+    Ok((Arc::new(App { db: Mutex::new(c), yt, limits, windows: Mutex::new(HashMap::new()) }), first))
 }
 
 /// Same as `router` but allows browser requests from exactly one origin (e.g. the player's address).
@@ -122,11 +191,12 @@ async fn auth(State(app): State<S>, mut req: Request<Body>, next: Next) -> Resul
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?
         .to_string();
+    let hash = sha(&tok);
     let role: Option<String> = app
         .db
         .lock()
         .unwrap()
-        .query_row("SELECT role FROM tokens WHERE hash=?1", [sha(&tok)], |r| r.get(0))
+        .query_row("SELECT role FROM tokens WHERE hash=?1", [&hash], |r| r.get(0))
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let role = match role.as_deref() {
@@ -134,7 +204,15 @@ async fn auth(State(app): State<S>, mut req: Request<Body>, next: Next) -> Resul
         Some("device") => Role::Device,
         _ => return Err(StatusCode::UNAUTHORIZED),
     };
+    if let Err(wait) = app.take(format!("req:{hash}"), 1, app.limits.req_per_min, 60) {
+        return Ok(Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, wait.to_string())
+            .body(Body::from("rate limit exceeded"))
+            .unwrap());
+    }
     req.extensions_mut().insert(role);
+    req.extensions_mut().insert(Caller(hash));
     Ok(next.run(req).await)
 }
 
@@ -430,7 +508,7 @@ const UPLOADS_TTL: i64 = 30 * 60;
 struct IdsQ {
     ids: String,
 }
-async fn yt_videos(State(a): State<S>, Query(q): Query<IdsQ>) -> R {
+async fn yt_videos(State(a): State<S>, Extension(who): Extension<Caller>, Query(q): Query<IdsQ>) -> R {
     let ids: Vec<String> = q.ids.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
     if ids.is_empty() || ids.len() > 50 || ids.iter().any(|i| parse_valid_video_id(i).is_none()) {
         return Err(bad("ids: 1-50 comma separated YouTube video ids"));
@@ -456,6 +534,7 @@ async fn yt_videos(State(a): State<S>, Query(q): Query<IdsQ>) -> R {
         if a.yt.key.is_none() {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
         }
+        a.yt_budget(&who, 1)?;
         let (cfg, m2) = (a.yt.clone(), missing.clone());
         let items = tokio::task::spawn_blocking(move || youtube::fetch_videos(&cfg, &m2))
             .await
@@ -479,7 +558,7 @@ async fn yt_videos(State(a): State<S>, Query(q): Query<IdsQ>) -> R {
 struct ChanQ {
     channel: String,
 }
-async fn yt_uploads(State(a): State<S>, Query(q): Query<ChanQ>) -> R {
+async fn yt_uploads(State(a): State<S>, Extension(who): Extension<Caller>, Query(q): Query<ChanQ>) -> R {
     let ch = q.channel;
     if !(ch.len() == 24 && ch.starts_with("UC") && ch.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) {
         return Err(bad("channel must be a YouTube channel id (UC…)"));
@@ -499,6 +578,7 @@ async fn yt_uploads(State(a): State<S>, Query(q): Query<ChanQ>) -> R {
     if a.yt.key.is_none() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
     }
+    a.yt_budget(&who, 2)?;
     let (cfg, ch2) = (a.yt.clone(), ch.clone());
     let ids = tokio::task::spawn_blocking(move || youtube::fetch_uploads(&cfg, &ch2))
         .await

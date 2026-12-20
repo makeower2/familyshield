@@ -4,7 +4,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: fs-hub [--db PATH] [--addr HOST:PORT] [--cors-origin ORIGIN]\n\
          \x20             [--tls-self-signed [--tls-san NAME]...] | [--tls-cert FILE --tls-key FILE]\n\
-         env: FS_YOUTUBE_API_KEY (YouTube Data API v3 key, stays on the hub)"
+         env: FS_YOUTUBE_API_KEY (YouTube Data API v3 key, stays on the hub)\n\
+         \x20     FS_LIMIT_REQ_PER_MIN (120), FS_LIMIT_YT_PER_TOKEN_HOUR (60), FS_LIMIT_YT_GLOBAL_DAY (3000)"
     );
     std::process::exit(2)
 }

@@ -15,9 +15,9 @@ Test: `cd hub && cargo build && cd ../player && NODE_PATH=$(npm root -g) node te
 
 ## Co NENÍ ověřeno / chybí
 - Skutečné přehrávání z YouTube (sandbox nemá přístup na youtube.com), Tizen a Android WebView.
-- Dotazy na YouTube Data API s reálným klíčem (kód je, ale nevyzkoušen proti živému API).
+- Dotazy na YouTube Data API s reálným klíčem: videa a nahrávky kanálu ověřeny proti živému API, ale přes lokální relay (`FS_YOUTUBE_BASE`); `ureq` v sandboxu s proxy samo nefunguje a přímé HTTPS spojení Hubu k YouTube ověřeno není.
 - Klasifikace obsahu (verdikt je zatím vždy „neznámý“), doporučování, Hub.
 - Vynucení: v lokálním režimu (bez Hubu) je stav v localStorage a dítě ho může změnit. V režimu s Hubem dítě pravidla změnit nemůže, ale může smazat konfiguraci Hubu v prohlížeči (pak běží lokální režim) – skutečná ochrana vyžaduje zamčené zařízení (Device Owner / kiosk).
 - Samopodepsaný certifikát Hubu prohlížeče ve výchozím stavu nedůvěřují: každé zařízení ho musí jednou ručně potvrdit (TV prohlížeče to nemusí umožnit). Použij vlastní CA / certifikát pro doménu v domácí síti (`--tls-cert`, `--tls-key`) nebo VPN.
-- Klíč YouTube API patří Hubu (`FS_YOUTUBE_API_KEY`); zařízení v režimu s Hubem ho nikdy nedostane. Chybí omezení počtu dotazů zařízení na Hub, takže zařízení může spotřebovat denní kvótu.
+- Klíč YouTube API patří Hubu (`FS_YOUTUBE_API_KEY`); zařízení v režimu s Hubem ho nikdy nedostane. Hub omezuje počet požadavků (výchozí 120/min na token), dotazy na YouTube (60/hod na token, jen cache miss) i celkový denní rozpočet (3000 volání); konfigurace `FS_LIMIT_REQ_PER_MIN`, `FS_LIMIT_YT_PER_TOKEN_HOUR`, `FS_LIMIT_YT_GLOBAL_DAY`. Čítače jsou v paměti a po restartu Hubu se nulují.
 - Klíč API je v prototypu v prohlížeči; v produkci patří jen na Hub.
