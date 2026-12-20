@@ -1,0 +1,98 @@
+//! Hub <-> (mock) YouTube Data API. The upstream is a local server that checks the API key.
+use axum::{body::Body, extract::{Query, State}, http::{Request, StatusCode}, routing::get, Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::{atomic::{AtomicUsize, Ordering}, Arc}};
+use tower::ServiceExt;
+
+async fn mock_upstream(hits: Arc<AtomicUsize>) -> String {
+    async fn videos(State(h): State<Arc<AtomicUsize>>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
+        h.fetch_add(1, Ordering::SeqCst);
+        if q.get("key").map(String::as_str) != Some("secret-key") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let items: Vec<Value> = q["id"].split(',').filter(|i| *i != "NOTFOUND000").map(|id| json!({
+            "id": id, "snippet": {"title": format!("t-{id}"), "description": "", "channelId": "UCgood", "channelTitle": "Dobré", "thumbnails": {"medium": {"url": "http://t/x.jpg"}}},
+            "contentDetails": {"duration": if id == "SHORTVIDEO1" { "PT30S" } else { "PT8M" }}, "status": {"madeForKids": true}})).collect();
+        Ok(Json(json!({"items": items})))
+    }
+    async fn channels(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
+        if q.get("key").map(String::as_str) != Some("secret-key") { return Err(StatusCode::FORBIDDEN); }
+        Ok(Json(json!({"items":[{"contentDetails":{"relatedPlaylists":{"uploads":"UUgood"}}}]})))
+    }
+    async fn playlist(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
+        if q.get("key").map(String::as_str) != Some("secret-key") || q.get("playlistId").map(String::as_str) != Some("UUgood") { return Err(StatusCode::FORBIDDEN); }
+        Ok(Json(json!({"items":[{"contentDetails":{"videoId":"GOODVIDEO01"}},{"contentDetails":{"videoId":"GOODVIDEO02"}}]})))
+    }
+    let app = Router::new().route("/videos", get(videos)).route("/channels", get(channels)).route("/playlistItems", get(playlist)).with_state(hits);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn req(app: &Router, uri: &str, tok: &str) -> (StatusCode, Value) {
+    let r = Request::builder().uri(uri).header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let st = resp.status();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+async fn hub(key: Option<&str>, base: String) -> (Router, String) {
+    let (app, parent) = fs_hub::open_with(":memory:", fs_hub::youtube::YtCfg { key: key.map(String::from), base }).unwrap();
+    (fs_hub::router(app), parent.unwrap())
+}
+
+#[tokio::test]
+async fn videos_are_fetched_normalised_and_cached() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits.clone()).await;
+    let (app, tok) = hub(Some("secret-key"), base).await;
+    let (st, j) = req(&app, "/v1/youtube/videos?ids=GOODVIDEO01,SHORTVIDEO1,NOTFOUND000", &tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["items"]["GOODVIDEO01"]["channel_title"], "Dobré");
+    assert_eq!(j["items"]["GOODVIDEO01"]["is_short"], false);
+    assert_eq!(j["items"]["SHORTVIDEO1"]["is_short"], true);
+    assert_eq!(j["items"]["GOODVIDEO01"]["made_for_kids"], true); // informational only
+    assert!(j["items"]["NOTFOUND000"].is_null());
+    assert!(!j.to_string().contains("secret-key"), "key must never be returned");
+    // second call is served from cache (no extra upstream request)
+    let before = hits.load(Ordering::SeqCst);
+    let (_, j2) = req(&app, "/v1/youtube/videos?ids=GOODVIDEO01,SHORTVIDEO1", &tok).await;
+    assert_eq!(j2["items"]["SHORTVIDEO1"]["is_short"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn uploads_and_validation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits).await;
+    let (app, tok) = hub(Some("secret-key"), base).await;
+    let (st, j) = req(&app, "/v1/youtube/uploads?channel=UCabcdefghijklmnopqrstuv", &tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["ids"], json!(["GOODVIDEO01", "GOODVIDEO02"]));
+    assert_eq!(req(&app, "/v1/youtube/uploads?channel=bad", &tok).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=short", &tok).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=", &tok).await.0, StatusCode::BAD_REQUEST);
+    let many = (0..51).map(|i| format!("AAAAAAAAA{i:02}")).collect::<Vec<_>>().join(",");
+    assert_eq!(req(&app, &format!("/v1/youtube/videos?ids={many}"), &tok).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", "wrong").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn missing_key_and_upstream_errors_do_not_leak_the_key() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits).await;
+    let (app, tok) = hub(None, base.clone()).await;
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (app, tok) = hub(Some("wrong-key"), base).await;
+    let r = Request::builder().uri("/v1/youtube/videos?ids=GOODVIDEO01").header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap();
+    let resp = app.oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!body.contains("wrong-key") && !body.contains("key="), "{body}");
+    // unreachable upstream
+    let (app, tok) = hub(Some("k"), "http://127.0.0.1:9".into()).await;
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::BAD_GATEWAY);
+}

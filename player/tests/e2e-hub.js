@@ -6,38 +6,62 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
+const GOODCH = 'UCgoodgoodgoodgoodgoodgo';
 const MOCK = {
-  GOODVIDEO01: { id: 'GOODVIDEO01', snippet: { title: 'Pohádka o kuřátku', channelId: 'UCgood', channelTitle: 'Dobré pohádky' }, contentDetails: { duration: 'PT8M' }, status: { madeForKids: true } },
+  GOODVIDEO01: { id: 'GOODVIDEO01', snippet: { title: 'Pohádka o kuřátku', channelId: GOODCH, channelTitle: 'Dobré pohádky' }, contentDetails: { duration: 'PT8M' }, status: { madeForKids: true } },
   ybLEIWIoNn0: { id: 'ybLEIWIoNn0', snippet: { title: 'seed', channelId: 'UCseed', channelTitle: 'Seed' }, contentDetails: { duration: 'PT5M' }, status: {} },
   OTHERVIDEO1: { id: 'OTHERVIDEO1', snippet: { title: 'Jiné', channelId: 'UCother', channelTitle: 'Jiný' }, contentDetails: { duration: 'PT5M' }, status: {} },
 };
-const UPLOADS = { UCgood: ['GOODVIDEO01'] };
+const UPLOADS = { [GOODCH]: ['GOODVIDEO01'] };
 const PLAYER = 'http://127.0.0.1:8765', HUB = 'http://127.0.0.1:8787';
+const http = require('http');
+const upstream = { hits: 0, badKey: 0 };
+// Mock of the YouTube Data API v3 (what the Hub talks to). Requires the hub's API key.
+const yt = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  upstream.hits++;
+  if (u.searchParams.get('key') !== 'e2e-key') { upstream.badKey++; res.writeHead(403); return res.end('{}'); }
+  res.setHeader('content-type', 'application/json');
+  if (u.pathname === '/videos') {
+    const items = u.searchParams.get('id').split(',').map((i) => MOCK[i]).filter(Boolean);
+    return res.end(JSON.stringify({ items }));
+  }
+  if (u.pathname === '/channels') return res.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU-' + u.searchParams.get('id') } } }] }));
+  if (u.pathname === '/playlistItems') {
+    const ch = u.searchParams.get('playlistId').slice(3);
+    return res.end(JSON.stringify({ items: (UPLOADS[ch] || []).map((v) => ({ contentDetails: { videoId: v } })) }));
+  }
+  res.writeHead(404); res.end('{}');
+});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
   const db = path.join(os.tmpdir(), `fs-e2e-${process.pid}.db`);
   const cleanup = () => { for (const f of [db, db + '-wal', db + '-shm']) fs.rmSync(f, { force: true }); };
   cleanup();
+  await new Promise((r) => yt.listen(8790, '127.0.0.1', r));
   const web = spawn('python3', ['-m', 'http.server', '8765', '--bind', '127.0.0.1'], { cwd: path.join(__dirname, '..'), stdio: 'ignore' });
   const hubBin = path.join(__dirname, '../../hub/target/debug/fs-hub');
-  const hub = spawn(hubBin, ['--db', db, '--addr', '127.0.0.1:8787', '--cors-origin', PLAYER]);
+  const hub = spawn(hubBin, ['--db', db, '--addr', '127.0.0.1:8787', '--cors-origin', PLAYER], { env: { ...process.env, FS_YOUTUBE_API_KEY: 'e2e-key', FS_YOUTUBE_BASE: 'http://127.0.0.1:8790' } });
   let out = '';
   hub.stdout.on('data', (d) => (out += d));
   await sleep(1200);
   const parentToken = (/TOKEN[^:]*: ([0-9a-f]{64})/.exec(out) || [])[1];
   assert.ok(parentToken, 'hub printed parent token');
   const browser = await chromium.launch();
-  const init = ([m, u]) => { window.FS_MOCK_META = m; window.FS_MOCK_UPLOADS = u; };
+  const init = () => {}; // hub mode: the player gets all YouTube data from the hub
+  const outside = [];
+  const watch = (pg) => pg.on('request', (r) => { const u = r.url(); if (!u.startsWith(PLAYER) && !u.startsWith(HUB) && !u.startsWith('data:')) outside.push(u); if (u.includes('e2e-key')) outside.push('KEY LEAK ' + u); });
   const errors = [];
   let failed = false;
-  const finish = async () => { await browser.close(); web.kill(); hub.kill(); cleanup(); process.exit(failed ? 1 : 0); };
+  const finish = async () => { await browser.close(); web.kill(); hub.kill(); yt.close(); cleanup(); process.exit(failed ? 1 : 0); };
   try {
     // ---- parent: login (wrong token first), pair a device, load seed list
     const pctx = await browser.newContext();
     await pctx.addInitScript(init, [MOCK, UPLOADS]);
     const parent = await pctx.newPage();
     parent.on('pageerror', (e) => errors.push(e.message));
+    watch(parent);
     parent.on('dialog', (d) => d.accept('Televize'));
     await parent.goto(`${PLAYER}/index.html?mock=1#/hub`);
     await parent.fill('#huburl', HUB);
@@ -62,6 +86,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await cctx.addInitScript((c) => { if (!localStorage.getItem('fs_hub')) localStorage.setItem('fs_hub', c); }, cfg);
     const child = await cctx.newPage();
     child.on('pageerror', (e) => errors.push(e.message));
+    watch(child);
     const check = async (id) => { await child.fill('#urlbox', `https://www.youtube.com/watch?v=${id}`); await child.click('#gobtn'); };
     await child.goto(`${PLAYER}/index.html?mock=1`);
     await child.waitForSelector('#urlbox');
@@ -119,6 +144,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await un.click('#gobtn');
     await un.waitForSelector('text=musí schválit rodič');
 
+    // the API key stays on the hub: devices never contact YouTube or see the key; the hub did use it
+    assert.deepStrictEqual(outside, [], 'player contacted something other than the hub: ' + outside.join(', '));
+    assert.ok(upstream.hits > 0 && upstream.badKey === 0, 'hub queried upstream with its key: ' + JSON.stringify(upstream));
+    await parent.click('button:has-text("Nastavení")').catch(() => {});
+    assert.strictEqual(await parent.locator('#apikey').count(), 0, 'no API key field on devices in hub mode');
     assert.deepStrictEqual(errors, [], 'page errors: ' + errors.join('; '));
     console.log('E2E-HUB OK (real Hub over HTTP+CORS; mock YouTube metadata)');
   } catch (e) { console.error('FAIL', e); failed = true; }

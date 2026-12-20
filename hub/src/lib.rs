@@ -10,6 +10,9 @@ use axum::{
     routing::{delete, get, post, put},
     Extension, Json, Router,
 };
+pub mod tls;
+pub mod youtube;
+
 use fs_core::media::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -19,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct App {
     db: Mutex<Connection>,
+    yt: youtube::YtCfg,
 }
 type S = Arc<App>;
 type R = Result<Json<Value>, (StatusCode, String)>;
@@ -54,11 +58,17 @@ CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, val
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, role TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, kind TEXT, title TEXT,
   channel_id TEXT, channel_title TEXT, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, decided_at INTEGER);
+CREATE TABLE IF NOT EXISTS yt_video(id TEXT PRIMARY KEY, json TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS yt_uploads(channel TEXT PRIMARY KEY, ids TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, media_id TEXT, title TEXT, decision TEXT, reason TEXT);
 ";
 
 /// Opens the DB, creates schema/defaults. Returns the app and, on first run, the new parent token.
 pub fn open(path: &str) -> rusqlite::Result<(S, Option<String>)> {
+    open_with(path, youtube::YtCfg::from_env())
+}
+
+pub fn open_with(path: &str, yt: youtube::YtCfg) -> rusqlite::Result<(S, Option<String>)> {
     let c = if path == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     c.execute_batch(SCHEMA)?;
@@ -70,7 +80,7 @@ pub fn open(path: &str) -> rusqlite::Result<(S, Option<String>)> {
         c.execute("INSERT INTO tokens VALUES(?1,'parent','initial',?2)", params![sha(&t), now()])?;
         first = Some(t);
     }
-    Ok((Arc::new(App { db: Mutex::new(c) }), first))
+    Ok((Arc::new(App { db: Mutex::new(c), yt }), first))
 }
 
 /// Same as `router` but allows browser requests from exactly one origin (e.g. the player's address).
@@ -93,6 +103,8 @@ pub fn router(app: S) -> Router {
         .route("/v1/rules", get(list_rules).post(add_rule))
         .route("/v1/rules/:id", delete(del_rule))
         .route("/v1/devices", post(add_device))
+        .route("/v1/youtube/videos", get(yt_videos))
+        .route("/v1/youtube/uploads", get(yt_uploads))
         .route("/v1/decide", post(decide))
         .route("/v1/approvals", get(list_approvals).post(ask_approval))
         .route("/v1/approvals/:id/decision", post(decide_approval))
@@ -409,4 +421,89 @@ async fn get_history(State(a): State<S>, Extension(r): Extension<Role>) -> R {
         .filter_map(|x| x.ok())
         .collect();
     Ok(Json(json!(v)))
+}
+
+const VIDEO_TTL: i64 = 6 * 3600; // retention of API data is limited by YouTube's terms; stay far below
+const UPLOADS_TTL: i64 = 30 * 60;
+
+#[derive(Deserialize)]
+struct IdsQ {
+    ids: String,
+}
+async fn yt_videos(State(a): State<S>, Query(q): Query<IdsQ>) -> R {
+    let ids: Vec<String> = q.ids.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    if ids.is_empty() || ids.len() > 50 || ids.iter().any(|i| parse_valid_video_id(i).is_none()) {
+        return Err(bad("ids: 1-50 comma separated YouTube video ids"));
+    }
+    let mut out = serde_json::Map::new();
+    let mut missing = vec![];
+    {
+        let c = a.db.lock().unwrap();
+        for id in &ids {
+            let row: Option<(String, i64)> = c
+                .query_row("SELECT json,at FROM yt_video WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(e500)?;
+            match row {
+                Some((j, at)) if now() - at < VIDEO_TTL => {
+                    out.insert(id.clone(), serde_json::from_str(&j).unwrap_or(Value::Null));
+                }
+                _ => missing.push(id.clone()),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        if a.yt.key.is_none() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
+        }
+        let (cfg, m2) = (a.yt.clone(), missing.clone());
+        let items = tokio::task::spawn_blocking(move || youtube::fetch_videos(&cfg, &m2))
+            .await
+            .map_err(e500)?
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        let c = a.db.lock().unwrap();
+        for it in items {
+            if let Some(id) = it["id"].as_str().map(String::from) {
+                c.execute("INSERT OR REPLACE INTO yt_video VALUES(?1,?2,?3)", params![id, it.to_string(), now()]).map_err(e500)?;
+                out.insert(id, it);
+            }
+        }
+        for id in missing {
+            out.entry(id).or_insert(Value::Null);
+        }
+    }
+    Ok(Json(json!({"items": out})))
+}
+
+#[derive(Deserialize)]
+struct ChanQ {
+    channel: String,
+}
+async fn yt_uploads(State(a): State<S>, Query(q): Query<ChanQ>) -> R {
+    let ch = q.channel;
+    if !(ch.len() == 24 && ch.starts_with("UC") && ch.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) {
+        return Err(bad("channel must be a YouTube channel id (UC…)"));
+    }
+    let cached: Option<(String, i64)> = a
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT ids,at FROM yt_uploads WHERE channel=?1", [&ch], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(e500)?;
+    if let Some((ids, at)) = cached {
+        if now() - at < UPLOADS_TTL {
+            return Ok(Json(json!({"ids": serde_json::from_str::<Value>(&ids).unwrap_or(json!([]))})));
+        }
+    }
+    if a.yt.key.is_none() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
+    }
+    let (cfg, ch2) = (a.yt.clone(), ch.clone());
+    let ids = tokio::task::spawn_blocking(move || youtube::fetch_uploads(&cfg, &ch2))
+        .await
+        .map_err(e500)?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    a.db.lock().unwrap().execute("INSERT OR REPLACE INTO yt_uploads VALUES(?1,?2,?3)", params![ch, json!(ids).to_string(), now()]).map_err(e500)?;
+    Ok(Json(json!({"ids": ids})))
 }

@@ -7,7 +7,7 @@ Přebuildování jádra: `./build.sh`. Test: `NODE_PATH=$(npm root -g) node test
 
 ## Režim s Hubem
 Hub drží pravidla mimo zařízení. Zařízení má jen **token zařízení** (čte pravidla, žádá o schválení, hlásí historii) a změnit je nemůže; rodič se přihlašuje **rodičovským tokenem** (jen v dané záložce). Pravidla se ukládají do cache; bez Hubu platí poslední uložená, a bez uložené kopie se nic automaticky nepřehraje.
-Spuštění: `cd hub && cargo run -- --cors-origin http://localhost:8000`, v přehrávači `#/hub` → adresa Hubu + token z výpisu Hubu → Nastavení → Spárovat toto zařízení.
+Spuštění: `cd hub && FS_YOUTUBE_API_KEY=... cargo run -- --cors-origin http://localhost:8000` (pro HTTPS přidej `--tls-self-signed --tls-san <IP nebo název>`), v přehrávači `#/hub` → adresa Hubu + token z výpisu Hubu → Nastavení → Spárovat toto zařízení.
 Test: `cd hub && cargo build && cd ../player && NODE_PATH=$(npm root -g) node tests/e2e-hub.js`.
 
 ## Co je ověřeno
@@ -18,5 +18,6 @@ Test: `cd hub && cargo build && cd ../player && NODE_PATH=$(npm root -g) node te
 - Dotazy na YouTube Data API s reálným klíčem (kód je, ale nevyzkoušen proti živému API).
 - Klasifikace obsahu (verdikt je zatím vždy „neznámý“), doporučování, Hub.
 - Vynucení: v lokálním režimu (bez Hubu) je stav v localStorage a dítě ho může změnit. V režimu s Hubem dítě pravidla změnit nemůže, ale může smazat konfiguraci Hubu v prohlížeči (pak běží lokální režim) – skutečná ochrana vyžaduje zamčené zařízení (Device Owner / kiosk).
-- Hub zatím bez TLS; klíč YouTube API je stále v prohlížeči zařízení.
+- Samopodepsaný certifikát Hubu prohlížeče ve výchozím stavu nedůvěřují: každé zařízení ho musí jednou ručně potvrdit (TV prohlížeče to nemusí umožnit). Použij vlastní CA / certifikát pro doménu v domácí síti (`--tls-cert`, `--tls-key`) nebo VPN.
+- Klíč YouTube API patří Hubu (`FS_YOUTUBE_API_KEY`); zařízení v režimu s Hubem ho nikdy nedostane. Chybí omezení počtu dotazů zařízení na Hub, takže zařízení může spotřebovat denní kvótu.
 - Klíč API je v prototypu v prohlížeči; v produkci patří jen na Hub.

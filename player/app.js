@@ -132,7 +132,14 @@
   function getMeta(id, forceShort) {
     if (state.meta[id] && Date.now() - state.meta[id].at < 6 * 3600e3) return Promise.resolve(state.meta[id].m);
     var p;
-    if (MOCK) {
+    if (hubOn()) {
+      // Klíč YouTube API zná jen Hub; zařízení se ptá Hubu.
+      p = dev('GET', '/v1/youtube/videos?ids=' + encodeURIComponent(id)).then(function (j) {
+        var m = j && j.items ? j.items[id] : null;
+        if (m && forceShort) m.is_short = true;
+        return m || null;
+      });
+    } else if (MOCK) {
       var it = (window.FS_MOCK_META || {})[id];
       p = Promise.resolve(it ? toMeta(it, forceShort) : null);
     } else {
@@ -144,6 +151,7 @@
     });
   }
   function uploads(channelId) {
+    if (hubOn()) return dev('GET', '/v1/youtube/uploads?channel=' + encodeURIComponent(channelId)).then(function (j) { return j.ids || []; });
     if (MOCK) return Promise.resolve(((window.FS_MOCK_UPLOADS || {})[channelId] || []).slice());
     return api('channels', { part: 'contentDetails', id: channelId }).then(function (j) {
       var pl = j.items && j.items[0] && j.items[0].contentDetails.relatedPlaylists.uploads;
@@ -171,7 +179,7 @@
 
   // ---------- rozhodnutí o videu ----------
   function evaluate(id, kind) {
-    return getMeta(id, kind === 'shorts').then(function (m) {
+    return getMeta(id, kind === 'shorts').catch(function () { return null; }).then(function (m) {
       if (!m) {
         // bez metadat: jen seznamy rodiče rozhodnou; jinak se ptáme (neznámé = nikdy automaticky přehrát)
         var d0 = decide({ id: id, channel_id: '', is_short: kind === 'shorts', verdict: null });
@@ -479,7 +487,6 @@
   function hSettings(body, fail) {
     var mode = h('select', { id: 'hmode' }, [h('option', { value: 'allowlist' }, ['Jen schválené (doporučeno pro mladší děti)']), h('option', { value: 'filtered' }, ['Filtrováno (neznámé se ptá rodiče)'])]);
     var shorts = h('select', { id: 'hshorts' }, [h('option', { value: 'block' }, ['Shorts vypnuté']), h('option', { value: 'approved_only' }, ['Shorts jen u schválených kanálů']), h('option', { value: 'allow' }, ['Shorts povolené (filtrované)'])]);
-    var key = h('input', { type: 'password', placeholder: 'Klíč YouTube Data API v3', id: 'apikey', value: state.settings.apiKey });
     var c = hubCfg(), out = h('div');
     par('GET', '/v1/policy').then(function (p) { mode.value = p.mode; shorts.value = p.shorts; }, fail);
     body.appendChild(h('div', {}, [h('p', {}, ['Režim:']), mode, h('p', {}, ['Shorts:']), shorts,
@@ -491,8 +498,7 @@
         par('POST', '/v1/devices', { name: name }).then(function (j) { var cfg = hubCfg(); cfg.deviceToken = j.token; localStorage.setItem('fs_hub', JSON.stringify(cfg)); viewParentHub('settings'); }, fail);
       }), ' ', btn('Odpojit od Hubu', 'bad', function () { localStorage.removeItem('fs_hub'); localStorage.removeItem('fs_policy_cache'); sessionStorage.removeItem('fs_ptoken'); hubPolicy = null; location.hash = '#/'; location.reload(); })]),
       h('h2', {}, ['Klíč YouTube API']),
-      h('p', { class: 'notice' }, ['Zatím se drží v prohlížeči tohoto zařízení. Dotazy na API přes Hub přijdou později.']), key,
-      h('p', {}, [btn('Uložit klíč', '', function () { state.settings.apiKey = key.value.trim(); save(); out.textContent = ''; out.appendChild(notice('ok', 'Klíč uložen.')); })]), out,
+      h('p', { class: 'notice ok' }, ['Klíč je uložen jen na Hubu (proměnná prostředí FS_YOUTUBE_API_KEY), zařízení ho nikdy nedostane.']), out,
       h('p', {}, [btn('Odhlásit rodiče', '', function () { sessionStorage.removeItem('fs_ptoken'); location.hash = '#/'; })])]));
   }
 
