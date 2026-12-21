@@ -318,7 +318,14 @@
         return { m: m, s: sc };
       });
       out.sort(function (a, b) { return b.s - a.s; });
-      return out.slice(0, limit || 12).map(function (x) { return x.m; });
+      // Střídavě z různých kanálů (nejlépe hodnocené z každého), ať nevyhrává jen kanál právě sledovaného videa.
+      var groups = {}, order = [];
+      out.forEach(function (x) { var k = x.m.channel_id || '?'; if (!groups[k]) { groups[k] = []; order.push(k); } groups[k].push(x.m); });
+      var mixed = [];
+      for (var round = 0; mixed.length < out.length; round++) {
+        order.forEach(function (k) { if (groups[k][round]) mixed.push(groups[k][round]); });
+      }
+      return mixed.slice(0, limit || 12);
     });
   }
 
@@ -349,7 +356,12 @@
       h('div', { class: 'meta' }, [m.channel_id ? h('a', { href: '#/channel/' + m.channel_id, class: 'ch' }, [m.channel_title || 'Kanál']) : h('span'), fav])];
     if (o.noPlay) kids_.push(h('span', { class: 'badge' }, ['čeká na schválení']));
     if (o.onRemove) kids_.push(btn('Odebrat ze seznamu', '', o.onRemove));
-    return h('div', { class: 'card vcard' }, kids_);
+    var c = h('div', { class: 'card vcard' }, kids_);
+    if (!o.noPlay) c.addEventListener('click', function (ev) {
+      if (ev.defaultPrevented || ev.target.closest('a,button')) return;   // odkazy a ♥ si klik řeší samy
+      location.hash = '#/watch/' + m.id + (m.is_short ? '?s=1' : '');
+    });
+    return c;
   }
   function section(title, ids_or_promise, emptyText, opt) {
     var grid = h('div', { class: 'grid' }), out = h('div');

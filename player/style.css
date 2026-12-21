@@ -54,3 +54,5 @@ a.ch{color:var(--muted);text-decoration:none}a.ch:hover{color:var(--gold)}
 /* Obraz v okně (PiP): jen přehrávač */
 body.pip .top,body.pip .side,body.pip .main>*:not(#player),body.pip h1{display:none!important}
 body.pip main{padding:0;max-width:none}body.pip .watch{display:block}body.pip #player{max-width:none;border-radius:0;width:100vw;height:100vh;aspect-ratio:auto}
+
+.vcard{cursor:pointer}.vcard a,.vcard button{touch-action:manipulation}

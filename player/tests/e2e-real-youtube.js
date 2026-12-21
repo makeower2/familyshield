@@ -5,10 +5,12 @@ const { spawn } = require('child_process');
 const http = require('http'), assert = require('assert'), path = require('path'), fs = require('fs'), os = require('os');
 const A = 'UCaaaaaaaaaaaaaaaaaaaaaa', ID = process.env.VIDEO || 'aqz-KE-bpKQ'; // Big Buck Bunny (Blender Foundation), embeddable
 const item = { id: ID, snippet: { title: 'Big Buck Bunny', channelId: A, channelTitle: 'Blender', tags: [], categoryId: '1' }, contentDetails: { duration: 'PT10M' }, status: {} };
+const ID2 = 'jNQXAC9IVRw'; // second video of the same fake channel
+const item2 = { id: ID2, snippet: { title: 'Me at the zoo', channelId: A, channelTitle: 'Blender', tags: [], categoryId: '1' }, contentDetails: { duration: 'PT5M' }, status: {} };
 const yt = http.createServer((q, r) => { const u = new URL(q.url, 'http://x'); r.setHeader('content-type', 'application/json');
-  if (u.pathname === '/videos') return r.end(JSON.stringify({ items: u.searchParams.get('chart') ? [{ id: ID }] : [item] }));
+  if (u.pathname === '/videos') return r.end(JSON.stringify({ items: u.searchParams.get('chart') ? [{ id: ID }] : u.searchParams.get('id').split(',').map((i) => (i === ID ? item : i === ID2 ? item2 : null)).filter(Boolean) }));
   if (u.pathname === '/channels') return r.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU' } } }] }));
-  if (u.pathname === '/playlistItems') return r.end(JSON.stringify({ items: [{ contentDetails: { videoId: ID } }] }));
+  if (u.pathname === '/playlistItems') return r.end(JSON.stringify({ items: [{ contentDetails: { videoId: ID } }, { contentDetails: { videoId: ID2 } }] }));
   r.end('{}'); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
@@ -24,7 +26,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await api('POST', '/v1/rules', { kind: 'channel', value: A, action: 'allow' });
   const px = process.env.HTTPS_PROXY ? new URL(process.env.HTTPS_PROXY) : null;
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'], proxy: px ? { server: `${px.protocol}//${px.host}`, username: decodeURIComponent(px.username), password: decodeURIComponent(px.password), bypass: '127.0.0.1,localhost' } : undefined });
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 900 } });
   await ctx.addInitScript((u) => localStorage.setItem('fs_hub', JSON.stringify(u)), { url: HUB, deviceToken: dev });
   const pg = await ctx.newPage();
   const errs = []; let failed = false;
@@ -34,6 +36,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await pg.click('main a.vt'); // open the detail from the catalogue
     await pg.waitForSelector('#vtitle:has-text("Big Buck Bunny")');
     await pg.waitForSelector('iframe[src*="youtube.com/embed"]', { timeout: 20000 });
+    // a click on a suggested video next to the real player opens it
+    await sleep(4000); console.log('SIDE:', (await pg.locator('#sidelist').innerText()).slice(0, 200));
+    await pg.waitForSelector('#sidelist .vcard', { timeout: 5000 });
+    await pg.locator('#sidelist .tl').first().scrollIntoViewIfNeeded();
+    const b = await pg.locator('#sidelist .tl').first().boundingBox();
+    const hit = await pg.evaluate(([x, y]) => { const e = document.elementFromPoint(x, y); return e ? e.tagName + ':' + ((e.closest('a') || {}).href || 'nolink') : 'null'; }, [b.x + b.width / 2, b.y + b.height / 2]);
+    console.log('element at the thumbnail:', hit);
+    await pg.locator('#sidelist .tl').first().click();
+    await pg.waitForFunction(() => document.getElementById('vtitle') && /zoo/.test(document.getElementById('vtitle').innerText), null, { timeout: 8000 });
+    console.log('side click opened the next video while the real YouTube iframe was on the page');
+    await pg.goBack(); await pg.waitForSelector('iframe[src*="youtube.com/embed"]', { timeout: 20000 });
     let last = '';
     for (let i = 0; i < 40; i++) {
       const st = await pg.evaluate(() => { const p = window.__fsPlayer; try { return { state: p.getPlayerState(), t: p.getCurrentTime(), d: p.getDuration() }; } catch (e) { return { err: String(e) }; } });
