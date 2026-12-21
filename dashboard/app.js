@@ -161,7 +161,11 @@
     api('GET', '/v1/rules').then(function (rules) {
       var vids = rules.filter(function (r) { return r.kind === 'video'; }).slice(0, 50).map(function (r) { return r.value; });
       var titles = vids.length ? api('GET', '/v1/youtube/videos?ids=' + encodeURIComponent(vids.join(','))).then(function (j) { return j.items; }, function () { return {}; }) : Promise.resolve({});
-      return titles.then(function (meta) {
+      var chids = rules.filter(function (r) { return r.kind === 'channel'; }).slice(0, 40).map(function (r) { return r.value; });
+      var chnames = {};
+      var names = Promise.all(chids.map(function (id) { return api('GET', '/v1/youtube/channel?id=' + encodeURIComponent(id) + '&info=1').then(function (j) { if (j && j.channel && j.channel.title) chnames[id] = j.channel.title; }, function () { /* zůstane kód */ }); }));
+      return Promise.all([titles, names]).then(function (res) {
+        var meta = res[0];
         var kind = h('select', { id: 'rkind', 'aria-label': 'Typ' }, [h('option', { value: 'video' }, ['Video (ID)']), h('option', { value: 'channel' }, ['Kanál (ID UC…)']), h('option', { value: 'channel_name' }, ['Název kanálu (jen blokace)']), h('option', { value: 'tag' }, ['Štítek (jen blokace)']), h('option', { value: 'keyword' }, ['Slovo v názvu (jen blokace)'])]);
         var val = h('input', { id: 'rvalue', placeholder: 'Hodnota', 'aria-label': 'Hodnota' });
         var act = h('select', { id: 'raction', 'aria-label': 'Akce' }, [h('option', { value: 'allow' }, ['Povolit']), h('option', { value: 'block' }, ['Zablokovat'])]);
@@ -170,7 +174,7 @@
           var m = r.kind === 'video' && meta[r.value];
           tbody.appendChild(h('tr', { 'data-rule': String(r.id) }, [
             h('td', {}, [KIND[r.kind] || r.kind]),
-            h('td', {}, [m ? m.title + ' (' + r.value + ')' : (r.kind === 'category' ? (CATS[r.value] || r.value) : r.value), r.kind === 'channel' && r.action === 'allow' && r.shorts ? ' – Shorts povoleny' : '']),
+            h('td', {}, [m ? m.title + ' (' + r.value + ')' : (r.kind === 'category' ? (CATS[r.value] || r.value) : (r.kind === 'channel' && chnames[r.value] ? chnames[r.value] + ' (' + r.value + ')' : r.value)), r.kind === 'channel' && r.action === 'allow' && r.shorts ? ' – Shorts povoleny' : '']),
             h('td', {}, [h('span', { class: 'badge ' + (r.action === 'allow' ? 'ok' : 'no') }, [r.action === 'allow' ? 'povoleno' : 'blokováno'])]),
             h('td', {}, [btn('Smazat', 'bad', function () { api('DELETE', '/v1/rules/' + r.id).then(viewRules, fail); })]),
           ]));

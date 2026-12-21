@@ -29,6 +29,7 @@ const yt = http.createServer((req, res) => {
     return res.end(JSON.stringify({ items }));
   }
   if (u.pathname === '/search') return res.end(JSON.stringify({ items: ['GOODVIDEO01', 'SIMILARVID1', 'OTHERVIDEO1'].map((v) => ({ id: { videoId: v } })) }));
+  if (u.pathname === '/channels' && u.searchParams.get('part') === 'snippet') return res.end(JSON.stringify({ items: [{ snippet: { title: 'Dobré pohádky', description: '', thumbnails: {} } }] }));
   if (u.pathname === '/channels') return res.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU-' + u.searchParams.get('id') } } }] }));
   if (u.pathname === '/playlistItems') {
     const ch = u.searchParams.get('playlistId').slice(3);
@@ -113,6 +114,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await parent.click('tr:has-text("GOODVIDEO01") >> text=Schválit kanál');
     await parent.waitForSelector('text=Žádné čekající žádosti');
 
+    // rules show the channel NAME (with the code in brackets), not just the code
+    await parent.click('button:has-text("Pravidla")');
+    await parent.waitForSelector(`td:has-text("Dobré pohádky (${GOODCH})")`);
+    await parent.click('button:has-text("Žádosti")');
+
     // ---- child picks it up after policy refresh (feed + play)
     await child.goto(`${PLAYER}/index.html?mock=1#/`);
     await child.reload();
@@ -156,6 +162,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const found = await child.locator('#results .card a.vt').allTextContents();
     assert.deepStrictEqual(found, ['Pohádka o kuřátku'], 'only the allowed result is shown, blocked ones are hidden');
     await child.waitForSelector('text=skrytých pravidly rodiče');
+
+    // ---- parent token saved on the device, protected by a PIN: survives closing the app, needs the PIN to reopen
+    const pw = await pctx.newPage();
+    await pw.goto(`${PLAYER}/index.html?mock=1#/hub`);
+    await pw.fill('#ptoken', parentToken);
+    await pw.check('#remember'); await pw.fill('#rpin', '12');
+    await pw.click('#hublogin'); await pw.waitForSelector('text=PIN musí mít 6–12 číslic');
+    await pw.fill('#rpin', '123456'); await pw.click('#hublogin');
+    await pw.waitForSelector('text=Žádné čekající žádosti');
+    const stored = await pw.evaluate(() => localStorage.getItem('fs_ptoken_enc'));
+    assert.ok(stored && !stored.includes(parentToken), 'token is stored encrypted, never in clear');
+    const pw2 = await pctx.newPage(); // new page = new sessionStorage, like reopening the app
+    await pw2.goto(`${PLAYER}/index.html?mock=1#/parent`);
+    await pw2.waitForSelector('#unlockpin');
+    assert.strictEqual(await pw2.evaluate(() => sessionStorage.getItem('fs_ptoken')), null);
+    await pw2.fill('#unlockpin', '000000'); await pw2.click('#unlockbtn'); await pw2.waitForSelector('text=Špatný PIN');
+    await sleep(2300);
+    await pw2.fill('#unlockpin', '123456'); await pw2.click('#unlockbtn');
+    await pw2.waitForSelector('text=Žádné čekající žádosti');
 
     // ---- parent sees the child's blocked history on the hub
     await parent.click('button:has-text("Historie")');

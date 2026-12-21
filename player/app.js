@@ -47,7 +47,31 @@
   var hubPolicy = null, hubStatus = '';
   function hubCfg() { try { return JSON.parse(localStorage.getItem('fs_hub') || 'null'); } catch (e) { return null; } }
   function hubOn() { var c = hubCfg(); return !!(c && c.url); }
-  function ptoken() { return sessionStorage.getItem('fs_ptoken') || ''; }
+  var PARENT_IDLE = 10 * 60e3;
+  function ptoken() {
+    var t = sessionStorage.getItem('fs_ptoken') || '', at = +sessionStorage.getItem('fs_ptoken_at') || 0;
+    if (t && Date.now() - at > PARENT_IDLE) { sessionStorage.removeItem('fs_ptoken'); return ''; }
+    return t;
+  }
+  function setPtoken(t) { sessionStorage.setItem('fs_ptoken', t); sessionStorage.setItem('fs_ptoken_at', String(Date.now())); }
+  function b64(u) { return btoa(String.fromCharCode.apply(null, new Uint8Array(u))); }
+  function unb64(x) { return Uint8Array.from(atob(x), function (c) { return c.charCodeAt(0); }); }
+  function pinKey(pin, salt) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveKey'])
+      .then(function (k) { return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: salt, iterations: 210000 }, k, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']); });
+  }
+  // Rodičovský token se ukládá jen zašifrovaný PINem (AES-GCM); bez PINu se z něj token nedá získat.
+  function saveToken(token, pin) {
+    var salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    return pinKey(pin, salt).then(function (k) { return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(token)); })
+      .then(function (c) { localStorage.setItem('fs_ptoken_enc', JSON.stringify({ s: b64(salt), i: b64(iv), c: b64(c) })); });
+  }
+  function loadToken(pin) {
+    var e = JSON.parse(localStorage.getItem('fs_ptoken_enc') || 'null');
+    if (!e) return Promise.reject(new Error('nic uloženo'));
+    return pinKey(pin, unb64(e.s)).then(function (k) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(e.i) }, k, unb64(e.c)); })
+      .then(function (b) { return new TextDecoder().decode(b); });
+  }
   function hubFetch(method, path, body, token) {
     var c = hubCfg();
     var ctl = new AbortController();
@@ -66,7 +90,7 @@
     }, function (e) { clearTimeout(timer); throw e; });
   }
   function dev(method, path, body) { var c = hubCfg(); return hubFetch(method, path, body, (c && c.deviceToken) || ''); }
-  function par(method, path, body) { return hubFetch(method, path, body, ptoken()); }
+  function par(method, path, body) { if (ptoken()) setPtoken(ptoken()); return hubFetch(method, path, body, ptoken()); }
   function refreshPolicy() {
     if (!hubOn()) return Promise.resolve();
     try { var cached = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null'); if (cached) hubPolicy = cached.policy; } catch (e) { /* ignorováno */ }
@@ -509,6 +533,21 @@
       if (m.made_for_kids) info.appendChild(h('p', {}, [h('span', { class: 'badge', title: 'Štítek nastavuje autor videa; není zárukou bezpečí.' }, ['štítek „pro děti“ od autora – není záruka'])]));
       pushWatched(m);
       log({ id: id, title: m.title, decision: 'play', reason: '' });
+      var sq = h('input', { type: 'search', placeholder: 'Hledat jiné video', 'aria-label': 'Hledat jiné video', id: 'sideq' });
+      var sres = h('div', { id: 'sideres' });
+      var sform = h('form', { class: 'row', id: 'sideform' }, [sq, h('button', { type: 'submit', class: 'primary', id: 'sidego' }, ['Hledat'])]);
+      sform.addEventListener('submit', function (ev) {
+        ev.preventDefault(); var q = sq.value.trim(); sres.textContent = '';
+        if (q.replace(/\s+/g, '').length < 2) return;
+        sres.appendChild(notice('', 'Hledám…'));
+        search(q).then(evalMany).then(function (rs) {
+          sres.textContent = ''; sres.appendChild(h('h2', {}, ['Výsledky: ' + q])); var n = 0;
+          rs.forEach(function (r) { if (allowed(r) && r.meta.id !== id) { sres.appendChild(card(r.meta)); n++; } });
+          if (!n) sres.appendChild(h('p', { class: 'muted' }, ['Nic vhodného jsem nenašel.']));
+          sres.appendChild(btn('Zavřít výsledky', '', function () { sres.textContent = ''; }));
+        }).catch(function (e) { sres.textContent = ''; sres.appendChild(notice('block', 'Hledání se nepovedlo: ' + e.message)); });
+      });
+      side.appendChild(sform); side.appendChild(sres);
       side.appendChild(h('h2', {}, ['Další videa']));
       var sl = h('div', { id: 'sidelist' }, [notice('', 'Načítám…')]); side.appendChild(sl);
       recommend(m, 10).then(function (ms) {
@@ -653,21 +692,36 @@ function kidsToggle() {
     var c = hubCfg() || {};
     var url = h('input', { type: 'url', placeholder: 'Adresa Hubu, např. http://192.168.1.10:8787', id: 'huburl', value: c.url || '' });
     var tok = h('input', { type: 'password', placeholder: 'Rodičovský token', id: 'ptoken', 'aria-label': 'Rodičovský token' });
+    var remember = h('input', { type: 'checkbox', id: 'remember' }), rpin = h('input', { type: 'password', inputmode: 'numeric', placeholder: 'PIN (6–12 číslic)', id: 'rpin', 'aria-label': 'PIN pro uložení tokenu' });
     var msg = h('div'); if (msgText) msg.appendChild(notice('block', msgText));
-    mount([h('h1', {}, ['Přihlášení rodiče k Hubu']), h('p', { class: 'muted' }, ['Token se drží jen v této záložce a po zavření zmizí.']),
-      h('div', { class: 'row' }, [url]), h('div', { class: 'row' }, [tok, h('button', { class: 'primary', id: 'hublogin', onclick: function () {
+    mount([h('h1', {}, ['Přihlášení rodiče k Hubu']), h('p', { class: 'muted' }, ['Token se drží jen dočasně. Chceš-li ho mít uložený, zaškrtni to a zvol PIN: token se uloží zašifrovaný PINem a příště stačí PIN.']),
+      h('div', { class: 'row' }, [url]), h('div', { class: 'row' }, [tok]),
+      h('div', { class: 'row' }, [h('label', {}, [remember, ' Uložit token v zařízení (chráněno PINem)']), rpin]),
+      h('div', { class: 'row' }, [h('button', { class: 'primary', id: 'hublogin', onclick: function () {
+        if (remember.checked && !/^\d{6,12}$/.test(rpin.value)) { msg.textContent = ''; msg.appendChild(notice('block', 'PIN musí mít 6–12 číslic.')); return; }
         var cfg = hubCfg() || {}; cfg.url = url.value.trim(); localStorage.setItem('fs_hub', JSON.stringify(cfg));
-        sessionStorage.setItem('fs_ptoken', tok.value.trim());
-        par('GET', '/v1/rules').then(function () { viewParentHub('queue'); }, function (e) {
+        setPtoken(tok.value.trim());
+        par('GET', '/v1/rules').then(function () { return remember.checked ? saveToken(tok.value.trim(), rpin.value) : null; }).then(function () { viewParentHub('queue'); }, function (e) {
           sessionStorage.removeItem('fs_ptoken'); msg.textContent = '';
           msg.appendChild(notice('block', e.status === 401 || e.status === 403 ? 'Token není platný.' : 'Hub se nepodařilo zastihnout: ' + e.message));
           if (!cfg.deviceToken) localStorage.removeItem('fs_hub');
         });
       } }, ['Přihlásit'])]), msg, h('p', {}, [h('a', { href: '#/' }, ['← Zpět'])])]);
   }
+  function pinUnlockView(msgText) {
+    var pin = h('input', { type: 'password', inputmode: 'numeric', placeholder: 'PIN', 'aria-label': 'PIN', id: 'unlockpin' }), msg = h('div');
+    if (msgText) msg.appendChild(notice('block', msgText));
+    function go() {
+      if (Date.now() < lockUntil) { msg.textContent = ''; msg.appendChild(notice('block', 'Zkus to za chvíli.')); return; }
+      loadToken(pin.value).then(function (t) { fails = 0; setPtoken(t); return par('GET', '/v1/rules'); })
+        .then(function () { viewParentHub('queue'); }, function () { fails++; lockUntil = Date.now() + Math.min(300, Math.pow(2, fails)) * 1000; sessionStorage.removeItem('fs_ptoken'); msg.textContent = ''; msg.appendChild(notice('block', 'Špatný PIN.')); });
+    }
+    mount([h('h1', {}, ['Zadej PIN']), h('div', { class: 'row' }, [pin, h('button', { class: 'primary', id: 'unlockbtn', onclick: go }, ['Odemknout'])]), msg,
+      h('p', {}, [h('a', { href: '#', onclick: function (ev) { ev.preventDefault(); hubLoginView(); } }, ['Zadat token ručně']), ' · ', h('a', { href: '#/' }, ['← Zpět'])])]);
+  }
   function viewParentHub(tab) {
     setNav('parent');
-    if (!ptoken()) return hubLoginView();
+    if (!ptoken()) return localStorage.getItem('fs_ptoken_enc') ? pinUnlockView() : hubLoginView();
     tab = tab || 'queue';
     var tabs = [['queue', 'Žádosti'], ['lists', 'Pravidla'], ['history', 'Historie'], ['settings', 'Nastavení']];
     var body = h('div');
@@ -757,9 +811,15 @@ function kidsToggle() {
     })]));
     body.appendChild(msg);
     par('GET', '/v1/rules').then(function (rules) {
+      var chnames = {};
+      return Promise.all(rules.filter(function (r) { return r.kind === 'channel'; }).slice(0, 40).map(function (r) {
+        return par('GET', '/v1/youtube/channel?id=' + encodeURIComponent(r.value) + '&info=1').then(function (j) { if (j && j.channel && j.channel.title) chnames[r.value] = j.channel.title; }, function () { /* zůstane kód */ });
+      })).then(function () { return [rules, chnames]; });
+    }).then(function (rc) {
+      var rules = rc[0], chnames = rc[1];
       var t = h('table');
       rules.forEach(function (r) {
-        t.appendChild(row([RULE_KIND[r.kind] || r.kind, (r.kind === 'category' ? (CATS[r.value] || r.value) : r.value) + (r.kind === 'channel' && r.action === 'allow' ? (r.shorts ? ' (Shorts povoleny)' : '') : ''),
+        t.appendChild(row([RULE_KIND[r.kind] || r.kind, (r.kind === 'category' ? (CATS[r.value] || r.value) : (r.kind === 'channel' && chnames[r.value] ? chnames[r.value] + ' (' + r.value + ')' : r.value)) + (r.kind === 'channel' && r.action === 'allow' ? (r.shorts ? ' (Shorts povoleny)' : '') : ''),
           h('span', { class: 'badge ' + (r.action === 'allow' ? 'ok' : 'no') }, [r.action === 'allow' ? 'schváleno' : 'zakázáno']),
           btn('Odebrat', '', function () { par('DELETE', '/v1/rules/' + r.id).then(function () { viewParentHub('lists'); }, fail); })]));
       });
@@ -788,10 +848,10 @@ function kidsToggle() {
       h('p', {}, [btn(c.deviceToken ? 'Spárovat znovu' : 'Spárovat toto zařízení', 'primary', function () {
         var name = (window.prompt && window.prompt('Název zařízení', 'Televize')) || 'Zařízení';
         par('POST', '/v1/devices', { name: name }).then(function (j) { var cfg = hubCfg(); cfg.deviceToken = j.token; localStorage.setItem('fs_hub', JSON.stringify(cfg)); viewParentHub('settings'); }, fail);
-      }), ' ', btn('Odpojit od Hubu', 'bad', function () { localStorage.removeItem('fs_hub'); localStorage.removeItem('fs_policy_cache'); sessionStorage.removeItem('fs_ptoken'); hubPolicy = null; location.hash = '#/'; location.reload(); })]),
+      }), ' ', btn('Odpojit od Hubu', 'bad', function () { localStorage.removeItem('fs_hub'); localStorage.removeItem('fs_policy_cache'); localStorage.removeItem('fs_ptoken_enc'); sessionStorage.removeItem('fs_ptoken'); hubPolicy = null; location.hash = '#/'; location.reload(); })]),
       h('h2', {}, ['Klíč YouTube API']),
       h('p', { class: 'notice ok' }, ['Klíč je uložen jen na Hubu (proměnná prostředí FS_YOUTUBE_API_KEY), zařízení ho nikdy nedostane.']), out,
-      h('p', {}, [btn('Odhlásit rodiče', '', function () { sessionStorage.removeItem('fs_ptoken'); location.hash = '#/'; })])]));
+      h('p', {}, [btn('Odhlásit rodiče', '', function () { sessionStorage.removeItem('fs_ptoken'); location.hash = '#/'; }), ' ', localStorage.getItem('fs_ptoken_enc') ? btn('Zapomenout uložený token', 'bad', function () { localStorage.removeItem('fs_ptoken_enc'); viewParentHub('settings'); }) : ''])]));
   }
 
   // ---------- router ----------

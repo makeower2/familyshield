@@ -78,6 +78,10 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     assert.strictEqual(await pg.evaluate(() => window.__yt[0].vars.autoplay), 1);
     await pg.waitForSelector('#sidelist .vcard'); // 8: next videos
     const side = await titles('#sidelist'); assert.ok(side.includes('Pohádka o myšce') && !side.includes('Horror pohádka pro odvážné') && !side.includes('Skibidi mix'), 'side: ' + side);
+    await pg.fill('#sideq', 'pohádky'); await pg.click('#sidego');
+    await pg.waitForSelector('#sideres .vcard');
+    assert.ok(!(await titles('#sideres')).includes('Skibidi mix'), 'search at the video hides blocked relatives');
+    assert.strictEqual(await pg.locator('#vtitle').innerText(), 'Pohádka o kuřátku', 'still on the same video');
     await shot('3-detail');
     // 9: favourites + new list
     await pg.click('#favbtn');
