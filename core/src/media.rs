@@ -57,6 +57,43 @@ pub fn normalize_channel_name(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
 
+/// Folds text for matching: lowercase, Czech/Slovak/common Latin diacritics removed, every run of
+/// non-alphanumerics becomes one space. "Pohádka o Kuřátku!" -> "pohadka o kuratku".
+pub fn fold_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut gap = true;
+    for c in s.chars().flat_map(|c| c.to_lowercase()) {
+        let f = match c {
+            'á' | 'ä' | 'à' | 'â' => 'a',
+            'č' | 'ç' => 'c',
+            'ď' => 'd',
+            'é' | 'ě' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ľ' | 'ĺ' => 'l',
+            'ň' | 'ñ' => 'n',
+            'ó' | 'ö' | 'ô' | 'ò' | 'õ' => 'o',
+            'ř' | 'ŕ' => 'r',
+            'š' | 'ś' => 's',
+            'ť' => 't',
+            'ú' | 'ů' | 'ü' | 'ù' | 'û' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ž' | 'ź' | 'ż' => 'z',
+            c => c,
+        };
+        if f.is_alphanumeric() {
+            out.push(f);
+            gap = false;
+        } else if !gap {
+            out.push(' ');
+            gap = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContentVerdict {
     Safe,
@@ -100,6 +137,10 @@ pub struct VideoInfo {
     pub channel_title: Option<String>,
     /// `None` = not classified yet.
     pub verdict: Option<ContentVerdict>,
+    /// Metadata used only by the parent's "similar videos" rules. Empty/None when unknown.
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    pub category_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +154,16 @@ pub struct MediaPolicy {
     pub blocked_videos: HashSet<String>,
     /// Normalised channel titles (see `normalize_channel_name`). Weak fallback until the channel ID is resolved.
     pub blocked_channel_names: HashSet<String>,
+    // --- "similar videos" rules (heuristic, from YouTube metadata; all stored folded, see `fold_text`) ---
+    /// One matching tag blocks the video.
+    pub blocked_tags: HashSet<String>,
+    /// Tags taken automatically from a blocked video: the video is blocked when at least `soft_min` of its tags are here.
+    pub soft_tags: HashSet<String>,
+    /// 0 disables the soft rule.
+    pub soft_min: usize,
+    /// Whole words/phrases in the title.
+    pub blocked_keywords: HashSet<String>,
+    pub blocked_categories: HashSet<String>,
 }
 
 impl MediaPolicy {
@@ -125,7 +176,58 @@ impl MediaPolicy {
             approved_videos: HashSet::new(),
             blocked_videos: HashSet::new(),
             blocked_channel_names: HashSet::new(),
+            blocked_tags: HashSet::new(),
+            soft_tags: HashSet::new(),
+            soft_min: 3,
+            blocked_keywords: HashSet::new(),
+            blocked_categories: HashSet::new(),
         }
+    }
+
+    pub fn block_tag(&mut self, t: &str) {
+        let f = fold_text(t);
+        if !f.is_empty() {
+            self.blocked_tags.insert(f);
+        }
+    }
+    pub fn soft_tag(&mut self, t: &str) {
+        let f = fold_text(t);
+        if !f.is_empty() {
+            self.soft_tags.insert(f);
+        }
+    }
+    pub fn block_keyword(&mut self, k: &str) {
+        let f = fold_text(k);
+        if !f.is_empty() {
+            self.blocked_keywords.insert(f);
+        }
+    }
+    /// True when any rule needs video metadata; callers that cannot supply it must not auto-play.
+    pub fn has_similarity_rules(&self) -> bool {
+        !self.blocked_tags.is_empty()
+            || !self.blocked_keywords.is_empty()
+            || !self.blocked_categories.is_empty()
+            || (self.soft_min > 0 && !self.soft_tags.is_empty())
+    }
+
+    fn similar_block(&self, v: &VideoInfo) -> Option<&'static str> {
+        if v.category_id.as_ref().is_some_and(|c| self.blocked_categories.contains(c)) {
+            return Some("category blocked by parent");
+        }
+        let tags: HashSet<String> = v.tags.iter().map(|t| fold_text(t)).filter(|t| !t.is_empty()).collect();
+        if tags.iter().any(|t| self.blocked_tags.contains(t)) {
+            return Some("tag blocked by parent");
+        }
+        if let Some(title) = &v.title {
+            let padded = format!(" {} ", fold_text(title));
+            if self.blocked_keywords.iter().any(|k| padded.contains(&format!(" {k} "))) {
+                return Some("keyword blocked by parent");
+            }
+        }
+        if self.soft_min > 0 && tags.iter().filter(|t| self.soft_tags.contains(*t)).count() >= self.soft_min {
+            return Some("similar to videos blocked by parent");
+        }
+        None
     }
 
     pub fn decide(&self, v: &VideoInfo) -> Decision {
@@ -144,6 +246,10 @@ impl MediaPolicy {
         }
         if self.approved_videos.contains(&v.id) {
             return Decision::Play; // explicit parent approval overrides classification
+        }
+        // Parent's similarity rules beat channel approval, but not an explicit approval of this very video (above).
+        if let Some(reason) = self.similar_block(v) {
+            return Decision::Block(reason);
         }
         let verdict = v.verdict.unwrap_or(ContentVerdict::Unknown);
         if verdict >= ContentVerdict::Inappropriate {
@@ -209,7 +315,7 @@ mod tests {
     }
 
     fn vid(id: &str, ch: &str, short: bool, v: Option<ContentVerdict>) -> VideoInfo {
-        VideoInfo { id: id.into(), channel_id: ch.into(), is_short: short, channel_title: None, verdict: v }
+        VideoInfo { id: id.into(), channel_id: ch.into(), is_short: short, channel_title: None, verdict: v, title: None, tags: vec![], category_id: None }
     }
 
     #[test]
@@ -252,6 +358,56 @@ mod tests {
         assert_eq!(p.decide(&vid("1", "c", false, Some(Safe))), Decision::Play);
         assert!(matches!(p.decide(&vid("2", "c", false, None)), Decision::AskParent(_)));
         assert!(matches!(p.decide(&vid("3", "c", false, Some(Inappropriate))), Decision::Block(_)));
+    }
+
+    #[test]
+    fn folding() {
+        assert_eq!(fold_text("Pohádka o Kuřátku!"), "pohadka o kuratku");
+        assert_eq!(fold_text("  ŽLUŤOUČKÝ   kůň,  "), "zlutoucky kun");
+        assert_eq!(fold_text("Minecraft: 100% fun"), "minecraft 100 fun");
+        assert_eq!(fold_text("!!!"), "");
+    }
+
+    fn rich(id: &str, ch: &str, title: &str, tags: &[&str], cat: &str) -> VideoInfo {
+        VideoInfo { title: Some(title.into()), tags: tags.iter().map(|t| t.to_string()).collect(), category_id: Some(cat.into()), ..vid(id, ch, false, Some(Safe)) }
+    }
+
+    #[test]
+    fn similar_by_tag_keyword_category_and_soft() {
+        let mut p = MediaPolicy::new(Mode::Filtered, ShortsPolicy::AllowFiltered);
+        p.approved_channels.insert("ok".into(), false);
+        assert_eq!(p.decide(&rich("1", "ok", "Hra", &["skibidi"], "20")), Decision::Play, "no rules -> unchanged");
+        p.block_tag("Skibidi Toilet");
+        p.block_keyword("Momo");
+        p.blocked_categories.insert("99".into());
+        // tag (folded, case/diacritics-insensitive), even on an APPROVED channel
+        assert!(matches!(p.decide(&rich("2", "ok", "x", &["SKIBIDI toilet", "fun"], "1")), Decision::Block("tag blocked by parent")));
+        // keyword = whole word in the title, not a substring
+        assert!(matches!(p.decide(&rich("3", "ok", "Strašné MOMO výzva", &[], "1")), Decision::Block("keyword blocked by parent")));
+        assert_eq!(p.decide(&rich("4", "ok", "Momoko cooking", &[], "1")), Decision::Play);
+        assert!(matches!(p.decide(&rich("5", "ok", "x", &[], "99")), Decision::Block("category blocked by parent")));
+        // explicit approval of this exact video wins over similarity (parent knows best)
+        p.approved_videos.insert("2".into());
+        assert_eq!(p.decide(&rich("2", "ok", "x", &["skibidi toilet"], "1")), Decision::Play);
+        // soft tags: needs soft_min matches
+        for t in ["a1", "b2", "c3", "d4"] { p.soft_tag(t); }
+        assert_eq!(p.decide(&rich("6", "ok", "x", &["a1", "b2", "zz"], "1")), Decision::Play);
+        assert!(matches!(p.decide(&rich("7", "ok", "x", &["a1", "B2", "c3"], "1")), Decision::Block("similar to videos blocked by parent")));
+        p.soft_min = 0; // disabled
+        assert_eq!(p.decide(&rich("8", "ok", "x", &["a1", "b2", "c3", "d4"], "1")), Decision::Play);
+        // duplicate tags on the video count once
+        p.soft_min = 3;
+        assert_eq!(p.decide(&rich("9", "ok", "x", &["a1", "a1", "A1"], "1")), Decision::Play);
+    }
+
+    #[test]
+    fn similarity_rules_flag_and_missing_metadata_is_not_a_block() {
+        let mut p = MediaPolicy::new(Mode::Filtered, ShortsPolicy::AllowFiltered);
+        assert!(!p.has_similarity_rules());
+        p.block_keyword("x y");
+        assert!(p.has_similarity_rules());
+        // without metadata the core cannot know: it does NOT guess (callers decide, see Hub)
+        assert_eq!(p.decide(&vid("1", "c", false, Some(Safe))), Decision::Play);
     }
 
     #[test]

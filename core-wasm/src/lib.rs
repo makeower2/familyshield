@@ -18,6 +18,16 @@ struct PolicyIn {
     blocked_videos: HashSet<String>,
     #[serde(default)]
     blocked_channel_names: Vec<String>,
+    #[serde(default)]
+    blocked_tags: Vec<String>,
+    #[serde(default)]
+    soft_tags: Vec<String>,
+    #[serde(default)]
+    soft_min: Option<usize>,
+    #[serde(default)]
+    blocked_keywords: Vec<String>,
+    #[serde(default)]
+    blocked_categories: HashSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +41,12 @@ struct VideoIn {
     is_short: bool,
     #[serde(default)]
     verdict: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    category_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +110,17 @@ pub fn decide_json(input: &str) -> String {
         p.approved_videos = d.policy.approved_videos;
         p.blocked_videos = d.policy.blocked_videos;
         p.blocked_channel_names = d.policy.blocked_channel_names.iter().map(|n| normalize_channel_name(n)).collect();
+        d.policy.blocked_tags.iter().for_each(|t| p.block_tag(t));
+        d.policy.soft_tags.iter().for_each(|t| p.soft_tag(t));
+        if let Some(n) = d.policy.soft_min {
+            p.soft_min = n;
+        }
+        d.policy.blocked_keywords.iter().for_each(|k| p.block_keyword(k));
+        p.blocked_categories = d.policy.blocked_categories;
         let v = VideoInfo {
+            title: d.video.title,
+            tags: d.video.tags,
+            category_id: d.video.category_id,
             id: d.video.id,
             channel_id: d.video.channel_id,
             is_short: d.video.is_short,
@@ -204,6 +230,16 @@ mod tests {
         let j2 = r#"{"policy":{"mode":"filtered","shorts":"allow"},"video":{"id":"abc","channel_id":"UC1","verdict":"safe"}}"#;
         assert_eq!(decide_json(j2), r#"{"decision":"play"}"#);
         assert!(decide_json("{").contains("error"));
+    }
+    #[test]
+    fn similarity_roundtrip() {
+        let j = r#"{"policy":{"mode":"filtered","shorts":"allow","blocked_tags":["Skibidi Toilet"],"soft_tags":["a","b"],"soft_min":2,"blocked_keywords":["momo"]},
+            "video":{"id":"v","channel_id":"UC1","verdict":"safe","title":"Hra","tags":["skibidi TOILET"]}}"#;
+        assert!(decide_json(j).contains("tag blocked by parent"));
+        let k = j.replace(r#""tags":["skibidi TOILET"]"#, r#""tags":["A","b"]"#);
+        assert!(decide_json(&k).contains("similar to videos blocked"));
+        let m = j.replace(r#""title":"Hra""#, r#""title":"Výzva MOMO""#).replace("skibidi TOILET", "x");
+        assert!(decide_json(&m).contains("keyword blocked"));
     }
     #[test]
     fn url() {
