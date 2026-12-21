@@ -54,6 +54,11 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await pg.waitForSelector('text=Dětský režim');
     let t = await titles('main'); t = [...new Set(t)].sort();
     assert.deepStrictEqual(t, ['Jak nakreslit kočku', 'Pohádka o kuřátku', 'Pohádka o myšce'], 'kids mode: approved videos only; foreign/popular and horror hidden: ' + t);
+    assert.ok(await pg.locator('#navparent').isHidden() && await pg.locator('#protect').isHidden(), 'child sees no Rodič / Ochrana zařízení');
+    assert.ok(await pg.locator('#lock').isVisible(), 'only the lock is visible');
+    await pg.goto(PLAYER + '/index.html#/parent'); await pg.reload();
+    await pg.waitForSelector('#ptoken'); assert.ok(await pg.locator('#navparent').isHidden(), 'parent area asks for the token, nav stays hidden');
+    await pg.goto(PLAYER + '/index.html#/');
     await shot('1-domu');
     // 3: search; blocked relatives hidden, unknown offers an approval request
     await api('POST', '/v1/rules/similar', { video_id: 'Skibidi0001', similar: { tags: ['skibidi toilet'] } });
@@ -91,6 +96,16 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await pg.click('#nextnotice button:has-text("Pustit hned")');
     await pg.waitForFunction(() => !/Pohadka0001/.test(location.hash) && /#\/watch\//.test(location.hash));
     await pg.waitForSelector('#vtitle');
+    // all allowed channels on one page; autoplay switch persists and disables the countdown
+    await pg.click('nav a:has-text("Kanály")'); await pg.waitForSelector('#chlist .chcard');
+    await pg.waitForSelector('#chlist >> text=Dobré pohádky');
+    assert.strictEqual(await pg.locator('#chlist .chcard').count(), 1);
+    await pg.click('#chlist .chcard'); await pg.waitForSelector('#chanvideos .vcard');
+    await pg.click('#chanvideos a.vt:has-text("Pohádka o kuřátku")'); await pg.waitForSelector('#autonext');
+    await pg.uncheck('#autonext'); await pg.waitForFunction(() => window.__ytEvents);
+    await pg.evaluate(() => window.__ytEvents.onStateChange({ data: 0 }));
+    await pg.waitForSelector('text=Automatické přehrání dalšího je vypnuté');
+    await pg.check('#autonext');
     // lists + history
     await pg.click('a:has-text("Oblíbené")'); await pg.waitForSelector('h1:has-text("Oblíbená videa")');
     await pg.waitForSelector('main a.vt:has-text("Pohádka o kuřátku")');

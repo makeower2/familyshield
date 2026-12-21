@@ -46,3 +46,7 @@ a.ch{color:var(--muted);text-decoration:none}a.ch:hover{color:var(--gold)}
 .chhead{display:flex;gap:16px;align-items:center}.chav{width:72px;height:72px;border-radius:50%}
 .watch{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px}.side .grid{grid-template-columns:1fr}
 @media (max-width:900px){.watch{grid-template-columns:1fr}}
+
+.chgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.chcard{display:flex;align-items:center;gap:12px;padding:12px;background:var(--panel);border:1px solid var(--copper);border-radius:14px;color:var(--text);text-decoration:none}
+.chcard:hover,.chcard:focus{background:var(--panel2)}.chav.ph{display:grid;place-items:center;background:var(--violet);color:#fff;width:48px;height:48px;border-radius:50%}.chcard .chav{width:48px;height:48px}

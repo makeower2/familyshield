@@ -960,10 +960,15 @@ async fn yt_channel(State(a): State<S>, Extension(who): Extension<Caller>, Query
             info
         }
     };
+    if q.info.is_some() {
+        return Ok(Json(json!({"channel": info, "ids": []})));
+    }
     let Json(up) = yt_uploads(State(a), Extension(who), Query(ChanQ { channel: ch })).await?;
     Ok(Json(json!({"channel": info, "ids": up["ids"]})))
 }
 #[derive(Deserialize)]
 struct ChanQ2 {
     id: String,
+    /// `info=1`: only name/picture/description (no uploads), for channel lists.
+    info: Option<String>,
 }
