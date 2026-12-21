@@ -53,6 +53,9 @@ pub fn normalize_item(it: &Value) -> Option<Value> {
         "channel_title": sn["channelTitle"],
         "thumb": sn["thumbnails"]["medium"]["url"],
         "is_short": short,
+        // used only by the parent's "similar videos" rules; capped to keep cache rows small
+        "tags": it["snippet"]["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).take(30).collect::<Vec<_>>()).unwrap_or_default(),
+        "category_id": sn["categoryId"],
         "seconds": secs,
         // informational only; never evidence of safety
         "made_for_kids": it["status"]["madeForKids"].as_bool().unwrap_or(false),

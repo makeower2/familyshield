@@ -10,7 +10,8 @@ const GOODCH = 'UCgoodgoodgoodgoodgoodgo';
 const MOCK = {
   GOODVIDEO01: { id: 'GOODVIDEO01', snippet: { title: 'Pohádka o kuřátku', channelId: GOODCH, channelTitle: 'Dobré pohádky' }, contentDetails: { duration: 'PT8M' }, status: { madeForKids: true } },
   ybLEIWIoNn0: { id: 'ybLEIWIoNn0', snippet: { title: 'seed', channelId: 'UCseed', channelTitle: 'Seed' }, contentDetails: { duration: 'PT5M' }, status: {} },
-  OTHERVIDEO1: { id: 'OTHERVIDEO1', snippet: { title: 'Jiné', channelId: 'UCother', channelTitle: 'Jiný' }, contentDetails: { duration: 'PT5M' }, status: {} },
+  OTHERVIDEO1: { id: 'OTHERVIDEO1', snippet: { title: 'Jiné', channelId: 'UCother', channelTitle: 'Jiný', tags: ['skibidi toilet', 'meme'], categoryId: '24' }, contentDetails: { duration: 'PT5M' }, status: {} },
+  SIMILARVID1: { id: 'SIMILARVID1', snippet: { title: 'Podobné video', channelId: GOODCH, channelTitle: 'Dobré pohádky', tags: ['Skibidi Toilet', 'fun'], categoryId: '24' }, contentDetails: { duration: 'PT6M' }, status: {} },
 };
 const UPLOADS = { [GOODCH]: ['GOODVIDEO01'] };
 const PLAYER = 'http://127.0.0.1:8765', HUB = 'http://127.0.0.1:8787';
@@ -117,6 +118,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await check('GOODVIDEO01');
     await child.waitForSelector('[data-mock-player=GOODVIDEO01]', { state: 'attached' });
 
+    // ---- "block similar": the child asks about OTHERVIDEO1; the parent blocks it AND its tag in the player UI
+    await child.goto(`${PLAYER}/index.html?mock=1#/`);
+    await child.waitForSelector('#urlbox');
+    await check('SIMILARVID1'); // approved channel, nothing blocked yet -> plays
+    await child.waitForSelector('[data-mock-player=SIMILARVID1]', { state: 'attached' });
+    await child.goto(`${PLAYER}/index.html?mock=1#/`);
+    await child.waitForSelector('#urlbox');
+    await check('OTHERVIDEO1');
+    await child.waitForSelector('text=musí schválit rodič');
+    await child.click('text=Požádat o schválení');
+    await child.waitForSelector('text=Žádost odeslána');
+    await parent.click('button:has-text("Žádosti")');
+    await parent.waitForSelector('tr:has-text("OTHERVIDEO1")');
+    await parent.click('tr:has-text("OTHERVIDEO1") >> text=Zakázat video…');
+    await parent.waitForSelector('[data-picker] >> text=Štítky videa');
+    await parent.locator('[data-picker] label:has-text("skibidi toilet")').locator('input').check();
+    await parent.click('[data-picker] button:has-text("Zablokovat")');
+    await parent.waitForSelector('text=Žádné čekající žádosti');
+    await child.goto(`${PLAYER}/index.html?mock=1#/`);
+    await child.reload();
+    await child.waitForSelector('#urlbox');
+    await check('SIMILARVID1'); // same tag, even on an approved channel -> blocked by the shared WASM policy
+    await child.waitForSelector('.notice.block >> text=Rodič zakázal videa s tímto štítkem');
+    await check('GOODVIDEO01'); // unrelated video of the approved channel still plays
+    await child.waitForSelector('[data-mock-player=GOODVIDEO01]', { state: 'attached' });
+
     // ---- parent sees the child's blocked history on the hub
     await parent.click('button:has-text("Historie")');
     await parent.waitForSelector('td:has-text("zablokováno")');
@@ -130,7 +157,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await child.waitForSelector('#urlbox');
     await check('ybLEIWIoNn0');
     await child.waitForSelector('.notice.block >> text=Zablokováno');
-    await check('OTHERVIDEO1');
+    await check('OTHERVIDEO1'); // blocked by parent: still blocked offline (cached rules)
+    await child.waitForSelector('.notice.block >> text=Zablokováno');
+    await check('SIMILARVID1'); // cached metadata + cached similarity rules: blocked offline too
+    await child.waitForSelector('.notice.block >> text=Rodič zakázal videa s tímto štítkem');
+    await check('UNKNOWNVID1'); // never seen: no metadata -> never auto-plays
     await child.waitForSelector('text=musí schválit rodič');
 
     // ---- unpaired device (url but no token) plays nothing automatically

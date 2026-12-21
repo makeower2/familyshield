@@ -20,7 +20,7 @@ async fn req(app: &Router, method: &str, uri: &str, tok: Option<&str>, body: Opt
 }
 
 async fn setup() -> (Router, String, String) {
-    let (app, parent) = fs_hub::open(":memory:").unwrap();
+    let (app, parent) = fs_hub::open_with(":memory:", fs_hub::youtube::YtCfg { key: None, base: "http://127.0.0.1:9".into() }).unwrap();
     let router = fs_hub::router(app);
     let parent = parent.expect("first run yields parent token");
     let (st, j) = req(&router, "POST", "/v1/devices", Some(&parent), Some(json!({"name":"TV"}))).await;
@@ -128,7 +128,7 @@ async fn rules_delete_history_and_persistence() {
 
 #[tokio::test]
 async fn cors_allows_only_configured_origin() {
-    let (app, _) = fs_hub::open(":memory:").unwrap();
+    let (app, _) = fs_hub::open_with(":memory:", fs_hub::youtube::YtCfg { key: None, base: "http://127.0.0.1:9".into() }).unwrap();
     let router = fs_hub::router_cors(app, "http://player.local:8000");
     let pre = |origin: &str| Request::builder().method("OPTIONS").uri("/v1/policy").header("origin", origin)
         .header("access-control-request-method", "GET").header("access-control-request-headers", "authorization")

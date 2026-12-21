@@ -152,7 +152,7 @@ pub fn open_with_limits(path: &str, yt: youtube::YtCfg, limits: Limits) -> rusql
     c.execute_batch(SCHEMA)?;
     // additive migration for databases created before `last_seen` existed (error = column already there)
     let _ = c.execute("ALTER TABLE tokens ADD COLUMN last_seen INTEGER", []);
-    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('mode','allowlist'),('shorts','block'),('rev','1')", [])?;
+    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('mode','allowlist'),('shorts','block'),('rev','1'),('similar_min','3')", [])?;
     let have: i64 = c.query_row("SELECT COUNT(*) FROM tokens WHERE role='parent'", [], |r| r.get(0))?;
     let mut first = None;
     if have == 0 {
@@ -181,6 +181,7 @@ pub fn router(app: S) -> Router {
         .route("/v1/policy", get(get_policy))
         .route("/v1/settings", put(put_settings))
         .route("/v1/rules", get(list_rules).post(add_rule))
+        .route("/v1/rules/similar", post(block_similar))
         .route("/v1/rules/:id", delete(del_rule))
         .route("/v1/devices", get(list_devices).post(add_device))
         .route("/v1/devices/:id", delete(del_device))
@@ -260,6 +261,9 @@ fn build_policy(c: &Connection) -> rusqlite::Result<(MediaPolicy, Value)> {
     let mut st = c.prepare("SELECT kind,value,action,shorts FROM rules")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?;
     let (mut ac, mut bc, mut av, mut bv, mut bn) = (serde_json::Map::new(), vec![], vec![], vec![], vec![]);
+    let (mut bt, mut stg, mut bk, mut bcat) = (vec![], vec![], vec![], vec![]);
+    let similar_min: usize = setting(c, "similar_min").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    p.soft_min = similar_min;
     for row in rows {
         let (kind, value, action, sh) = row?;
         match (kind.as_str(), action.as_str()) {
@@ -283,11 +287,28 @@ fn build_policy(c: &Connection) -> rusqlite::Result<(MediaPolicy, Value)> {
                 p.blocked_channel_names.insert(normalize_channel_name(&value));
                 bn.push(value);
             }
+            ("tag", "block") => {
+                p.block_tag(&value);
+                bt.push(value);
+            }
+            ("tag_soft", "block") => {
+                p.soft_tag(&value);
+                stg.push(value);
+            }
+            ("keyword", "block") => {
+                p.block_keyword(&value);
+                bk.push(value);
+            }
+            ("category", "block") => {
+                p.blocked_categories.insert(value.clone());
+                bcat.push(value);
+            }
             _ => {}
         }
     }
     let doc = json!({"rev":rev,"mode":mode,"shorts":shorts,"approved_channels":ac,"blocked_channels":bc,
-        "approved_videos":av,"blocked_videos":bv,"blocked_channel_names":bn});
+        "approved_videos":av,"blocked_videos":bv,"blocked_channel_names":bn,
+        "blocked_tags":bt,"soft_tags":stg,"soft_min":similar_min,"blocked_keywords":bk,"blocked_categories":bcat});
     Ok((p, doc))
 }
 
@@ -300,6 +321,8 @@ async fn get_policy(State(a): State<S>) -> R {
 struct SettingsIn {
     mode: Option<String>,
     shorts: Option<String>,
+    /// How many tags of a video must match auto-collected tags of blocked videos (0 = off, max 10).
+    similar_min: Option<u32>,
 }
 async fn put_settings(State(a): State<S>, Extension(r): Extension<Role>, Json(i): Json<SettingsIn>) -> R {
     parent_only(r)?;
@@ -316,6 +339,12 @@ async fn put_settings(State(a): State<S>, Extension(r): Extension<Role>, Json(i)
         }
         c.execute("UPDATE settings SET value=?1 WHERE key='shorts'", [s]).map_err(e500)?;
     }
+    if let Some(n) = i.similar_min {
+        if n > 10 {
+            return Err(bad("similar_min must be 0-10"));
+        }
+        c.execute("UPDATE settings SET value=?1 WHERE key='similar_min'", [n.to_string()]).map_err(e500)?;
+    }
     bump_rev(&c).map_err(e500)?;
     Ok(Json(build_policy(&c).map_err(e500)?.1))
 }
@@ -329,7 +358,20 @@ struct RuleIn {
     shorts: bool,
 }
 fn put_rule(c: &Connection, i: &RuleIn) -> Result<(), (StatusCode, String)> {
-    let ok_kind = ["video", "channel", "channel_name"].contains(&i.kind.as_str());
+    let similar_kind = ["tag", "tag_soft", "keyword", "category"].contains(&i.kind.as_str());
+    if similar_kind {
+        // heuristic rules: block only; sensible lengths so one stray letter cannot block half of YouTube
+        let f = fold_text(&i.value);
+        let min = if i.kind == "keyword" { 3 } else { 2 };
+        let ok = i.action == "block"
+            && f.len() >= min
+            && i.value.len() <= 100
+            && (i.kind != "category" || i.value.trim().bytes().all(|b| b.is_ascii_digit()));
+        if !ok {
+            return Err(bad("invalid similarity rule"));
+        }
+    }
+    let ok_kind = similar_kind || ["video", "channel", "channel_name"].contains(&i.kind.as_str());
     if !ok_kind || !["allow", "block"].contains(&i.action.as_str()) || i.value.trim().is_empty() || i.value.len() > 200 {
         return Err(bad("invalid rule"));
     }
@@ -450,11 +492,40 @@ fn decision_json(d: Decision) -> Value {
 }
 /// Authoritative decision. Verdict is always "not classified" until the classifier exists;
 /// the uploader's "made for kids" flag is deliberately not accepted as input.
-async fn decide(State(a): State<S>, Json(i): Json<DecideIn>) -> R {
+async fn decide(State(a): State<S>, Extension(who): Extension<Caller>, Json(i): Json<DecideIn>) -> R {
+    // The hub looks the video up itself: a device cannot hide tags/title/channel by sending less.
+    let id = i.video.id.clone();
+    let meta = if parse_valid_video_id(&id).is_some() && a.yt.key.is_some() {
+        meta_for(&a, &who, vec![id.clone()]).await.ok().and_then(|mut m| m.remove(&id)).filter(|v| v.is_object())
+    } else {
+        None
+    };
     let c = a.db.lock().unwrap();
     let (p, _) = build_policy(&c).map_err(e500)?;
-    let v = VideoInfo { id: i.video.id, channel_id: i.video.channel_id, channel_title: i.video.channel_title, is_short: i.video.is_short, verdict: None };
-    Ok(Json(decision_json(p.decide(&v))))
+    let mut v = VideoInfo {
+        id: i.video.id,
+        channel_id: i.video.channel_id,
+        channel_title: i.video.channel_title,
+        is_short: i.video.is_short,
+        verdict: None,
+        title: None,
+        tags: vec![],
+        category_id: None,
+    };
+    if let Some(m) = &meta {
+        v.channel_id = m["channel_id"].as_str().unwrap_or("").to_string();
+        v.channel_title = m["channel_title"].as_str().map(String::from);
+        v.is_short = m["is_short"].as_bool().unwrap_or(false);
+        v.title = m["title"].as_str().map(String::from);
+        v.tags = m["tags"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
+        v.category_id = m["category_id"].as_str().map(String::from);
+    }
+    let mut d = p.decide(&v);
+    // Fail closed: similarity rules exist but this video could not be checked against them.
+    if meta.is_none() && p.has_similarity_rules() && d == Decision::Play {
+        d = Decision::AskParent("could not check the video against similarity rules");
+    }
+    Ok(Json(decision_json(d)))
 }
 
 #[derive(Deserialize)]
@@ -498,14 +569,94 @@ async fn list_approvals(State(a): State<S>, Extension(r): Extension<Role>, Query
         .collect();
     Ok(Json(json!(v)))
 }
+/// Extra rules a parent can attach to blocking a video: "and also everything like it".
+#[derive(Deserialize, Default)]
+struct SimilarIn {
+    /// Block the whole channel of the video.
+    #[serde(default)]
+    channel: bool,
+    /// Tags that block on a single match (chosen by the parent from the video's tags).
+    #[serde(default)]
+    tags: Vec<String>,
+    /// Whole words/phrases in titles (chosen by the parent).
+    #[serde(default)]
+    keywords: Vec<String>,
+    /// Automatically take the video's tags as "soft" tags (blocks videos sharing `similar_min` of them).
+    #[serde(default)]
+    soft_from_video: bool,
+    /// Block the whole YouTube category of the video (coarse, e.g. all of "Gaming").
+    #[serde(default)]
+    category: bool,
+}
+impl SimilarIn {
+    fn needs_meta(&self) -> bool {
+        self.soft_from_video || self.category
+    }
+}
+
+/// All-or-nothing: if `f` fails, every rule it wrote is rolled back.
+fn atomic<T>(c: &Connection, f: impl FnOnce() -> Result<T, (StatusCode, String)>) -> Result<T, (StatusCode, String)> {
+    c.execute_batch("SAVEPOINT fs_atomic").map_err(e500)?;
+    match f() {
+        Ok(v) => {
+            c.execute_batch("RELEASE fs_atomic").map_err(e500)?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK TO fs_atomic; RELEASE fs_atomic");
+            Err(e)
+        }
+    }
+}
+
+/// Writes the similarity rules. `meta` is the video's cached metadata (required for soft tags / category).
+fn apply_similar(c: &Connection, s: &SimilarIn, channel_id: Option<&str>, meta: Option<&Value>) -> Result<(), (StatusCode, String)> {
+    let rule = |kind: &str, value: &str| RuleIn { kind: kind.into(), value: value.to_string(), action: "block".into(), shorts: false };
+    if s.tags.len() > 50 || s.keywords.len() > 20 {
+        return Err(bad("too many tags/keywords"));
+    }
+    if s.channel {
+        let ch = channel_id.filter(|c| !c.is_empty()).ok_or_else(|| bad("channel id unknown"))?;
+        put_rule(c, &rule("channel", ch))?;
+    }
+    for t in &s.tags {
+        put_rule(c, &rule("tag", t.trim()))?;
+    }
+    for k in &s.keywords {
+        put_rule(c, &rule("keyword", k.trim()))?;
+    }
+    if s.needs_meta() {
+        let m = meta.filter(|m| m.is_object()).ok_or_else(|| (StatusCode::BAD_GATEWAY, "video metadata unavailable".into()))?;
+        if s.soft_from_video {
+            for t in m["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).take(15) {
+                if fold_text(t).len() >= 2 {
+                    put_rule(c, &rule("tag_soft", t.trim()))?;
+                }
+            }
+        }
+        if s.category {
+            let cat = m["category_id"].as_str().ok_or_else(|| bad("video has no category"))?;
+            put_rule(c, &rule("category", cat))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct DecisionIn {
     decision: String,
+    /// Only with `block_video`.
+    similar: Option<SimilarIn>,
 }
-async fn decide_approval(State(a): State<S>, Extension(r): Extension<Role>, Path(id): Path<i64>, Json(i): Json<DecisionIn>) -> R {
+async fn decide_approval(State(a): State<S>, Extension(r): Extension<Role>, Extension(who): Extension<Caller>, Path(id): Path<i64>, Json(i): Json<DecisionIn>) -> R {
     parent_only(r)?;
-    let c = a.db.lock().unwrap();
-    let row: Option<(String, Option<String>, String)> = c
+    if i.similar.is_some() && i.decision != "block_video" {
+        return Err(bad("similar only goes with block_video"));
+    }
+    let row: Option<(String, Option<String>, String)> = a
+        .db
+        .lock()
+        .unwrap()
         .query_row("SELECT media_id,channel_id,status FROM approvals WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(e500)?;
@@ -513,18 +664,68 @@ async fn decide_approval(State(a): State<S>, Extension(r): Extension<Role>, Path
     if status != "pending" {
         return Err((StatusCode::CONFLICT, "already decided".into()));
     }
+    let meta = match &i.similar {
+        Some(s) if s.needs_meta() => meta_for(&a, &who, vec![media.clone()]).await?.remove(&media),
+        _ => None,
+    };
+    let c = a.db.lock().unwrap();
     let rule = |kind: &str, value: String, action: &str| RuleIn { kind: kind.into(), value, action: action.into(), shorts: false };
-    match i.decision.as_str() {
-        "approve_video" => put_rule(&c, &rule("video", media, "allow"))?,
-        "block_video" => put_rule(&c, &rule("video", media, "block"))?,
-        "approve_channel" | "block_channel" => {
-            let ch = chan.filter(|s| !s.is_empty()).ok_or_else(|| bad("request has no channel id"))?;
-            put_rule(&c, &rule("channel", ch, if i.decision == "approve_channel" { "allow" } else { "block" }))?
+    atomic(&c, || {
+        match i.decision.as_str() {
+            "approve_video" => put_rule(&c, &rule("video", media, "allow"))?,
+            "block_video" => {
+                put_rule(&c, &rule("video", media, "block"))?;
+                if let Some(s) = &i.similar {
+                    apply_similar(&c, s, chan.as_deref(), meta.as_ref())?;
+                }
+            }
+            "approve_channel" | "block_channel" => {
+                let ch = chan.filter(|s| !s.is_empty()).ok_or_else(|| bad("request has no channel id"))?;
+                put_rule(&c, &rule("channel", ch, if i.decision == "approve_channel" { "allow" } else { "block" }))?
+            }
+            "deny" => {}
+            _ => return Err(bad("unknown decision")),
         }
-        "deny" => {}
-        _ => return Err(bad("unknown decision")),
+        let n = c.execute("UPDATE approvals SET status=?1, decided_at=?2 WHERE id=?3 AND status='pending'", params![i.decision, now(), id]).map_err(e500)?;
+        if n == 0 {
+            return Err((StatusCode::CONFLICT, "already decided".into()));
+        }
+        Ok(())
+    })?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct BlockSimilarIn {
+    video_id: String,
+    /// Also block the video itself (default true).
+    #[serde(default = "yes")]
+    block_video: bool,
+    #[serde(default)]
+    similar: SimilarIn,
+}
+fn yes() -> bool {
+    true
+}
+/// Parent: block a video (given by id, e.g. from the lists screen) together with chosen similar content.
+async fn block_similar(State(a): State<S>, Extension(r): Extension<Role>, Extension(who): Extension<Caller>, Json(i): Json<BlockSimilarIn>) -> R {
+    parent_only(r)?;
+    if parse_valid_video_id(&i.video_id).is_none() {
+        return Err(bad("video_id must be a YouTube video id"));
     }
-    c.execute("UPDATE approvals SET status=?1, decided_at=?2 WHERE id=?3", params![i.decision, now(), id]).map_err(e500)?;
+    let meta = if i.similar.needs_meta() || i.similar.channel {
+        meta_for(&a, &who, vec![i.video_id.clone()]).await?.remove(&i.video_id).filter(|m| m.is_object())
+    } else {
+        None
+    };
+    let c = a.db.lock().unwrap();
+    atomic(&c, || {
+        if i.block_video {
+            put_rule(&c, &RuleIn { kind: "video".into(), value: i.video_id.clone(), action: "block".into(), shorts: false })?;
+        }
+        let ch = meta.as_ref().and_then(|m| m["channel_id"].as_str());
+        apply_similar(&c, &i.similar, ch, meta.as_ref())
+    })?;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -566,6 +767,11 @@ async fn yt_videos(State(a): State<S>, Extension(who): Extension<Caller>, Query(
     if ids.is_empty() || ids.len() > 50 || ids.iter().any(|i| parse_valid_video_id(i).is_none()) {
         return Err(bad("ids: 1-50 comma separated YouTube video ids"));
     }
+    Ok(Json(json!({"items": meta_for(&a, &who, ids).await?})))
+}
+
+/// Metadata for valid video ids from the cache, fetching misses from YouTube (costs budget). Unknown ids map to null.
+async fn meta_for(a: &S, who: &Caller, ids: Vec<String>) -> Result<serde_json::Map<String, Value>, (StatusCode, String)> {
     let mut out = serde_json::Map::new();
     let mut missing = vec![];
     {
@@ -587,7 +793,7 @@ async fn yt_videos(State(a): State<S>, Extension(who): Extension<Caller>, Query(
         if a.yt.key.is_none() {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
         }
-        a.yt_budget(&who, 1)?;
+        a.yt_budget(who, 1)?;
         let (cfg, m2) = (a.yt.clone(), missing.clone());
         let items = tokio::task::spawn_blocking(move || youtube::fetch_videos(&cfg, &m2))
             .await
@@ -604,7 +810,7 @@ async fn yt_videos(State(a): State<S>, Extension(who): Extension<Caller>, Query(
             out.entry(id).or_insert(Value::Null);
         }
     }
-    Ok(Json(json!({"items": out})))
+    Ok(out)
 }
 
 #[derive(Deserialize)]

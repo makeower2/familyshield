@@ -16,7 +16,8 @@ const yt = http.createServer((req, res) => {
   res.setHeader('content-type', 'application/json');
   if (u.searchParams.get('key') !== 'e2e-key') { res.writeHead(403); return res.end('{}'); }
   if (u.pathname === '/videos') {
-    return res.end(JSON.stringify({ items: u.searchParams.get('id').split(',').map((id) => ({ id, snippet: { title: 'Pohádka ' + id, channelId: 'UCgoodgoodgoodgoodgoodgo', channelTitle: 'Dobré pohádky' }, contentDetails: { duration: 'PT8M' }, status: {} })) }));
+    const T = { BADVIDEO001: ['skibidi toilet', 'meme'], SIMILARVID1: ['Skibidi Toilet', 'fun'], UNRELATED01: ['pohádka'] };
+    return res.end(JSON.stringify({ items: u.searchParams.get('id').split(',').map((id) => ({ id, snippet: { title: id === 'BADVIDEO001' ? 'Skibidi Toilet díl 1' : 'Pohádka ' + id, channelId: 'UCgoodgoodgoodgoodgoodgo', channelTitle: 'Dobré pohádky', tags: T[id] || [], categoryId: '24' }, contentDetails: { duration: 'PT8M' }, status: {} })) }));
   }
   res.end('{}');
 });
@@ -100,6 +101,23 @@ const yt = http.createServer((req, res) => {
     await page.click('#addrule');
     await page.waitForSelector('#msg');
 
+    // "block similar": child asks about a video, the parent blocks it with the video's tag + title word
+    await call(devToken, 'POST', '/v1/approvals', { media_id: 'BADVIDEO001', title: 'Skibidi Toilet díl 1', channel_id: 'UCgoodgoodgoodgoodgoodgo', channel_title: 'Dobré pohádky' });
+    await page.click('a:has-text("Žádosti")');
+    await page.waitForSelector('[data-approval]');
+    await page.click('button:has-text("Zablokovat video…")');
+    await page.waitForSelector('[data-picker] >> text=Štítky videa');
+    await page.locator('[data-picker] label:has-text("skibidi toilet")').locator('input').check();
+    await page.locator('[data-picker] label:has-text("skibidi")').last().locator('input').check();
+    await page.click('#doblock');
+    await page.waitForSelector('text=Žádné čekající žádosti');
+    const dec = async (id) => (await (await call(devToken, 'POST', '/v1/decide', { video: { id, channel_id: 'UCgoodgoodgoodgoodgoodgo', is_short: false } })).json());
+    assert.strictEqual((await dec('SIMILARVID1')).decision, 'block', 'related video (same tag) is blocked');
+    assert.notStrictEqual((await dec('UNRELATED01')).decision, 'block', 'unrelated video is not blocked');
+    await page.click('a:has-text("Pravidla")');
+    await page.waitForSelector('tr:has-text("Štítek"):has-text("skibidi toilet")');
+    await page.waitForSelector('tr:has-text("Slovo v názvu"):has-text("skibidi")');
+
     // devices: last seen shown; revoke kills the token immediately
     await page.click('a:has-text("Zařízení")');
     await page.waitForSelector('[data-device]');
@@ -110,7 +128,7 @@ const yt = http.createServer((req, res) => {
 
     // quota meter counted the single upstream lookup
     await page.click('a:has-text("Přehled")');
-    await page.waitForSelector('text=Denní rozpočet Hubu: 1 / 3000');
+    await page.waitForSelector('text=/Denní rozpočet Hubu: [1-9]\\d* \\/ 3000/');
 
     // history page renders and logout clears the session token
     await page.click('a:has-text("Historie")');
