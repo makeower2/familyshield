@@ -25,6 +25,7 @@ android {
 val copyPlayer = tasks.register<Copy>("copyPlayer") {
     from("../../player") { include("index.html", "app.js", "style.css", "fs_core.wasm", "seed.json") }
     into(layout.buildDirectory.dir("generated/player-assets/player"))
+    outputs.upToDateWhen { false }   // the stamp must be rewritten on every build
     // Visible build stamp (git commit + build time) so it is obvious which version is installed.
     doLast {
         val sha = try { ProcessBuilder("git", "rev-parse", "--short", "HEAD").directory(rootDir).start().inputStream.bufferedReader().readText().trim() } catch (e: Exception) { "?" }
