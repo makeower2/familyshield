@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.ConsoleMessage
+import android.content.pm.ApplicationInfo
+import android.util.Log
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -85,7 +88,8 @@ class PlayerActivity : Activity() {
             // Hub on the home LAN is plain http (prototype); the page itself is only our bundled code.
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
-        WebView.setWebContentsDebuggingEnabled(false)
+        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        WebView.setWebContentsDebuggingEnabled(debuggable)   // debug build only: chrome://inspect
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? = loader.shouldInterceptRequest(r.url)
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean = !r.url.toString().startsWith("$ORIGIN/player/")
@@ -102,6 +106,10 @@ class PlayerActivity : Activity() {
                 hideSystemUi()
             }
             override fun onHideCustomView() { leaveFullscreen() }
+            override fun onConsoleMessage(m: ConsoleMessage): Boolean {
+                if (debuggable) Log.d("FsPlayer", "${m.message()} (${m.sourceId().substringAfterLast('/')}:${m.lineNumber()})")
+                return true
+            }
         }
         web.addJavascriptInterface(object {
             @JavascriptInterface fun canPip(): Boolean = this@PlayerActivity.canPip()

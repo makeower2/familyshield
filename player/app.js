@@ -894,6 +894,17 @@ function kidsToggle() {
     location.hash = p.error ? '#/search/' + encodeURIComponent(v) : '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : '');
   });
   window.addEventListener('hashchange', setKidsBadge);
+  // diagnostika (vidět v `adb logcat -s FsPlayer` v debug sestavení)
+  function desc(e) { return e ? (e.tagName || '?') + (e.className && e.className.baseVal === undefined ? '.' + String(e.className).split(' ')[0] : '') : 'null'; }
+  window.addEventListener('error', function (e) { console.error('JS error: ' + e.message); });
+  window.addEventListener('unhandledrejection', function (e) { console.error('Promise rejected: ' + (e.reason && e.reason.message || e.reason)); });
+  window.addEventListener('hashchange', function () { console.log('hashchange -> ' + location.hash); });
+  ['touchstart', 'click'].forEach(function (t) {
+    document.addEventListener(t, function (ev) {
+      var x = ev.touches && ev.touches[0] ? ev.touches[0] : ev, top = document.elementFromPoint(x.clientX, x.clientY);
+      console.log(t + ' target=' + desc(ev.target) + ' top=' + desc(top) + ' link=' + ((ev.target.closest && ev.target.closest('a') || {}).href || '-'));
+    }, true);
+  });
   // volá aplikace (Android): obraz v okně nad plochou / pauza, když aplikace není vidět (YouTube zakazuje přehrávání na pozadí)
   window.__fsPip = function (on) { document.body.classList.toggle('pip', !!on); };
   window.__fsBackground = function () { try { if (window.__fsPlayer && window.__fsPlayer.pauseVideo) window.__fsPlayer.pauseVideo(); } catch (e) { /* přehrávač není načten */ } };
