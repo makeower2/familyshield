@@ -155,6 +155,6 @@ class FsVpnService : VpnService() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("fs", "FamilyShield", NotificationManager.IMPORTANCE_LOW))
         return Notification.Builder(this, "fs").setContentTitle("FamilyShield").setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true).build()
+            .setSmallIcon(R.drawable.ic_stat_shield).setOngoing(true).build()
     }
 }
