@@ -35,6 +35,7 @@ class MainActivity : Activity() {
         toggle = Button(this).apply { setOnClickListener { onToggle() } }
         status = TextView(this).apply { textSize = 16f }
         root.addView(toggle, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        root.addView(Button(this).apply { text = "Otevřít přehrávač"; setOnClickListener { startActivity(Intent(this@MainActivity, PlayerActivity::class.java)) } }, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         root.addView(status)
         setContentView(root)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)

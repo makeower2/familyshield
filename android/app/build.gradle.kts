@@ -18,6 +18,15 @@ android {
     testOptions { unitTests.all { it.systemProperty("java.library.path", file("../../core-android/target/debug").absolutePath) } }
     // Native libs come from ../build-native.sh (Rust, fs-core-android) into src/main/jniLibs/<abi>/
 }
+// The player (../player) is bundled into the APK as assets/player/ (same code as the web version).
+val copyPlayer = tasks.register<Copy>("copyPlayer") {
+    from("../../player") { include("index.html", "app.js", "style.css", "fs_core.wasm", "seed.json") }
+    into(layout.buildDirectory.dir("generated/player-assets/player"))
+}
+android.sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/player-assets"))
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach { dependsOn(copyPlayer) }
+
 dependencies {
+    implementation("androidx.webkit:webkit:1.12.1")
     testImplementation("junit:junit:4.13.2")
 }
