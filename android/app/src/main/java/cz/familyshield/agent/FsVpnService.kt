@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -42,6 +43,8 @@ class FsVpnService : VpnService() {
         val recentBlocked = ConcurrentLinkedDeque<String>()
     }
 
+    /** Debug builds only: log every queried domain (visible via adb logcat, never stored). */
+    private val debuggable by lazy { (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 }
     private var tun: ParcelFileDescriptor? = null
     private var engine = 0L
     @Volatile private var upstream: InetAddress = InetAddress.getByName(FALLBACK_UPSTREAM)
@@ -111,6 +114,7 @@ class FsVpnService : VpnService() {
                 if (n <= 0) continue
                 val pkt = buf.copyOf(n)
                 val d = Decoded.parse(Native.nativeHandle(engine, pkt, n, vpnDns))
+                if (debuggable && d.tag != Decoded.DROP) Log.d("FsVpn", (if (d.tag == Decoded.BLOCKED) "BLOCK " else "ALLOW ") + d.domain)
                 when (d.tag) {
                     Decoded.BLOCKED -> {
                         blocked.incrementAndGet(); remember(d.domain)
