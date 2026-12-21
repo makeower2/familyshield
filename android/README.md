@@ -27,3 +27,8 @@ Potřebuje Android SDK 34 (`local.properties` s `sdk.dir`).
 - Není napojení na Hub (politika, párování, hlášení), PIN ani časové limity.
 - Dítě může VPN vypnout v systému: aplikace to jen zobrazí (`onRevoke`), nezabrání tomu. Skutečná ochrana vyžaduje Device Owner (viz `docs/`).
 - Minimální UI bez Compose, bez ikon a lokalizace.
+
+## Přehrávač v aplikaci
+Tlačítko „Otevřít přehrávač“ spustí `player/` (zabalený do APK) ve WebView na `https://appassets.androidplatform.net/player/` – bezpečný původ, takže PIN (WebCrypto) funguje bez HTTPS hostingu. Přehrávač se na Hub připojuje stejně jako ve webu (`#/hub`); Hub musí běžet na počítači v síti: `fs-hub --addr 0.0.0.0:8787 --cors-origin https://appassets.androidplatform.net` a v přehrávači zadat `http://<IP počítače>:8787`. Aplikace proto povoluje http (`usesCleartextTraffic`) a smíšený obsah jen pro tento WebView.
+
+Neověřeno na zařízení: přehrávání přes YouTube IFrame z tohoto původu (možné chyby 150/153), spárování s Hubem po síti, chování mimo domácí síť (bez Hubu platí jen uložená pravidla). Oficiální YouTube a Brave přehrávač **nezablokuje**.
