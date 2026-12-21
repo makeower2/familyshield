@@ -793,6 +793,8 @@ function kidsToggle() {
     location.hash = p.error ? '#/search/' + encodeURIComponent(v) : '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : '');
   });
   window.addEventListener('hashchange', setKidsBadge);
+  var pb = document.getElementById('protect');
+  if (pb && window.FsApp) { pb.hidden = false; pb.addEventListener('click', function (ev) { ev.preventDefault(); window.FsApp.openProtection(); }); }
   window.__fs = { decide: function (v) { return decide(v); }, state: function () { return state; } }; // pro testy
   load();
   setKidsBadge();

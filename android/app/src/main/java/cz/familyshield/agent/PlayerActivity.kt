@@ -3,6 +3,8 @@ package cz.familyshield.agent
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.webkit.JavascriptInterface
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebResourceRequest
@@ -58,6 +60,8 @@ class PlayerActivity : Activity() {
             override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? = loader.shouldInterceptRequest(r.url)
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean = !r.url.toString().startsWith("$ORIGIN/player/")
         }
+        // Only our own bundled pages can reach this (navigation is locked to the origin above).
+        web.addJavascriptInterface(object { @JavascriptInterface fun openProtection() { runOnUiThread { startActivity(Intent(this@PlayerActivity, MainActivity::class.java)) } } }, "FsApp")
         setContentView(web)
         if (b == null) web.loadUrl("$ORIGIN/player/index.html")
         else web.restoreState(b)
