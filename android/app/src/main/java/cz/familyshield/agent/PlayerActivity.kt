@@ -7,6 +7,8 @@ import android.content.Intent
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.ConsoleMessage
+import android.graphics.Bitmap
+import android.os.Message
 import android.content.pm.ApplicationInfo
 import android.util.Log
 import android.app.PictureInPictureParams
@@ -60,6 +62,17 @@ class PlayerActivity : Activity() {
         if (!canPip()) return
         try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (_: Exception) { /* not allowed right now */ }
     }
+    private val vidRe = Regex("(?:[?&]v=|youtu\\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
+    /** A link to YouTube (e.g. a suggestion tile inside the embedded player) is never opened as a web page:
+     *  the video id is handed to the app, which runs it through the FamilyShield policy and plays it in our own player page. */
+    private fun openVideoFromUrl(url: String): Boolean {
+        val host = Uri.parse(url).host ?: return false
+        if (!(host.endsWith("youtube.com") || host == "youtu.be")) return false
+        Log.d("FsPlayer", "intercepted YouTube link: $url")
+        val id = vidRe.find(url)?.groupValues?.get(1) ?: return true
+        runOnUiThread { web.evaluateJavascript("window.__fsOpenVideo && window.__fsOpenVideo('$id')", null) }
+        return true
+    }
     private fun js(code: String) { web.evaluateJavascript(code, null) }
     private fun hideSystemUi() {
         @Suppress("DEPRECATION")
@@ -87,12 +100,18 @@ class PlayerActivity : Activity() {
             allowContentAccess = false
             // Hub on the home LAN is plain http (prototype); the page itself is only our bundled code.
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            setSupportMultipleWindows(true)     // tiles in the YouTube player open links in a new window; we catch them
         }
         val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         WebView.setWebContentsDebuggingEnabled(debuggable)   // debug build only: chrome://inspect
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? = loader.shouldInterceptRequest(r.url)
-            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean = !r.url.toString().startsWith("$ORIGIN/player/")
+            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                val u = r.url.toString()
+                if (u.startsWith("$ORIGIN/player/")) return false
+                openVideoFromUrl(u)
+                return true
+            }
         }
         // Only our own bundled pages can reach this (navigation is locked to the origin above).
         web.addJavascriptInterface(object { @JavascriptInterface fun openProtection() { runOnUiThread { startActivity(Intent(this@PlayerActivity, MainActivity::class.java)) } } }, "FsApp")
@@ -106,6 +125,16 @@ class PlayerActivity : Activity() {
                 hideSystemUi()
             }
             override fun onHideCustomView() { leaveFullscreen() }
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+                val tmp = WebView(this@PlayerActivity)      // JavaScript stays off; it only reads the target URL and is destroyed at once
+                tmp.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean { openVideoFromUrl(r.url.toString()); v.post { v.destroy() }; return true }
+                    override fun onPageStarted(v: WebView, url: String, f: Bitmap?) { openVideoFromUrl(url); v.stopLoading(); v.post { v.destroy() } }
+                }
+                (resultMsg.obj as WebView.WebViewTransport).webView = tmp
+                resultMsg.sendToTarget()
+                return true
+            }
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                 if (debuggable && !m.message().startsWith("Mixed Content")) Log.d("FsPlayer", "${m.message()} (${m.sourceId().substringAfterLast('/')}:${m.lineNumber()})")
                 return true

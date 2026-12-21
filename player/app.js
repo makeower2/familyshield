@@ -967,6 +967,8 @@ function kidsToggle() {
     }, true);
   });
   // volá aplikace (Android): obraz v okně nad plochou / pauza, když aplikace není vidět (YouTube zakazuje přehrávání na pozadí)
+  // volá aplikace, když se v přehrávači YouTube klepne na odkaz na jiné video: otevře se v naší stránce a projde pravidly
+  window.__fsOpenVideo = function (id) { if (VID.test(id)) location.hash = '#/watch/' + id; };
   window.__fsPip = function (on) { document.body.classList.toggle('pip', !!on); };
   window.__fsBackground = function () { try { if (window.__fsPlayer && window.__fsPlayer.pauseVideo) window.__fsPlayer.pauseVideo(); } catch (e) { /* přehrávač není načten */ } };
   var lo = document.getElementById('lockout');

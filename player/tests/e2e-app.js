@@ -102,6 +102,10 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await pg.waitForSelector('#vtitle:has-text("Pohádka o myšce")');
     await pg.evaluate(() => { window.__curVid = undefined; }); await pg.goBack();
     await pg.waitForSelector('#vtitle:has-text("Pohádka o kuřátku")'); await pg.waitForSelector('#sidelist .vcard');
+    // a YouTube link caught by the app (tile in the player) opens through the policy in our page
+    await pg.evaluate(() => window.__fsOpenVideo('Skibidi0001'));
+    await pg.waitForSelector('text=Toto video nelze přehrát');
+    await pg.goBack(); await pg.waitForSelector('#vtitle:has-text("Pohádka o kuřátku")'); await pg.waitForSelector('#sidelist .vcard');
     // the side list is clickable (thumbnail and title) and opens that video
     const sideFirst = await pg.locator('#sidelist a.vt').first().innerText();
     await pg.locator('#sidelist .tl').first().scrollIntoViewIfNeeded();
