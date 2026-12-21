@@ -93,6 +93,16 @@ pub fn fetch_uploads(cfg: &YtCfg, channel: &str) -> Result<Vec<String>, String> 
     Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["contentDetails"]["videoId"].as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
+/// Blocking. Up to 20 embeddable videos for a query, YouTube's strict safe-search on. Costs 100 quota units.
+pub fn fetch_search(cfg: &YtCfg, q: &str) -> Result<Vec<String>, String> {
+    let j = get(
+        cfg,
+        "search",
+        &[("part", "id"), ("type", "video"), ("q", q), ("maxResults", "20"), ("safeSearch", "strict"), ("videoEmbeddable", "true"), ("regionCode", "CZ"), ("relevanceLanguage", "cs")],
+    )?;
+    Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["id"]["videoId"].as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

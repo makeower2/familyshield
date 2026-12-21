@@ -27,6 +27,7 @@ const yt = http.createServer((req, res) => {
     const items = u.searchParams.get('id').split(',').map((i) => MOCK[i]).filter(Boolean);
     return res.end(JSON.stringify({ items }));
   }
+  if (u.pathname === '/search') return res.end(JSON.stringify({ items: ['GOODVIDEO01', 'SIMILARVID1', 'OTHERVIDEO1'].map((v) => ({ id: { videoId: v } })) }));
   if (u.pathname === '/channels') return res.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU-' + u.searchParams.get('id') } } }] }));
   if (u.pathname === '/playlistItems') {
     const ch = u.searchParams.get('playlistId').slice(3);
@@ -143,6 +144,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await child.waitForSelector('.notice.block >> text=Rodič zakázal videa s tímto štítkem');
     await check('GOODVIDEO01'); // unrelated video of the approved channel still plays
     await child.waitForSelector('[data-mock-player=GOODVIDEO01]', { state: 'attached' });
+
+    // ---- search: results are only candidates; the blocked video and its relative are hidden, the rest is offered
+    await child.goto(`${PLAYER}/index.html#/`);
+    await child.waitForSelector('#searchbox');
+    await child.fill('#searchbox', 'pohádky');
+    await child.click('#searchbtn');
+    await child.waitForSelector('#results .card');
+    const found = await child.locator('#results .card strong').allTextContents();
+    assert.deepStrictEqual(found, ['Pohádka o kuřátku'], 'only the allowed result is shown, blocked ones are hidden');
+    await child.waitForSelector('text=skrytých pravidly rodiče');
 
     // ---- parent sees the child's blocked history on the hub
     await parent.click('button:has-text("Historie")');

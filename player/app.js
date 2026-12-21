@@ -214,9 +214,15 @@
       if (p.error) { out.appendChild(notice('block', 'Tohle není platný odkaz na video z YouTube.')); return; }
       evaluate(p.id, p.kind).then(function (r) { handleResult(p, r, out); });
     }
+    var sbox = h('input', { type: 'search', placeholder: 'Hledat videa', 'aria-label': 'Hledat videa', id: 'searchbox' });
+    var sout = h('div', { id: 'searchout' }), sgrid = h('div', { class: 'grid', id: 'results' });
+    var sform = h('form', { class: 'row', id: 'searchform' }, [sbox, h('button', { class: 'primary', type: 'submit', id: 'searchbtn' }, ['Hledat'])]);
+    sform.addEventListener('submit', function (ev) { ev.preventDefault(); runSearch(sbox.value.trim(), sgrid, sout); });
     mount([
       h('h1', {}, ['Videa']),
       hubOn() && hubStatus ? notice('block', hubStatus) : h('span'),
+      sform, sout, sgrid,
+      h('h2', {}, ['Vložit odkaz']),
       h('div', { class: 'row' }, [input, h('button', { class: 'primary', onclick: go, id: 'gobtn' }, ['Zkontrolovat'])]),
       out,
       h('h2', {}, ['Schválená videa']),
@@ -245,11 +251,43 @@
       save(); done();
     } }, ['Požádat o schválení']));
   }
-  function card(m) {
+  function search(q) {
+    if (hubOn()) return dev('GET', '/v1/youtube/search?q=' + encodeURIComponent(q)).then(function (j) { return j.ids || []; });
+    if (MOCK) return Promise.resolve(((window.FS_MOCK_SEARCH || {})[q.toLowerCase()] || []).slice());
+    return api('search', { part: 'id', type: 'video', q: q, maxResults: 20, safeSearch: 'strict', videoEmbeddable: 'true' })
+      .then(function (j) { return (j.items || []).map(function (i) { return i.id && i.id.videoId; }).filter(Boolean); });
+  }
+  // Výsledky hledání jsou jen kandidáti: každý projde stejným rozhodnutím jako odkaz. Zablokovaná a podobná se nezobrazí.
+  function runSearch(q, grid, out) {
+    grid.textContent = ''; out.textContent = '';
+    if (q.replace(/\s+/g, '').length < 2) { out.appendChild(notice('', 'Napiš aspoň dva znaky.')); return; }
+    out.appendChild(notice('', 'Hledám…'));
+    search(q).then(function (ids) {
+      return Promise.all(ids.map(function (id) { return evaluate(id, null); }));
+    }).then(function (rs) {
+      out.textContent = '';
+      var shown = 0, hidden = 0;
+      rs.forEach(function (r) {
+        if (!r.meta) return;
+        if (r.d.decision === 'play') { grid.appendChild(card(r.meta)); shown++; }
+        else if (r.d.decision === 'block') { hidden++; }
+        else {
+          shown++;
+          var slot = h('div');
+          var c = card(r.meta, true);
+          c.appendChild(h('button', { onclick: function () { slot.textContent = ''; handleResult({ id: r.meta.id, kind: 'watch' }, r, slot); } }, ['Požádat o schválení']));
+          c.appendChild(slot); grid.appendChild(c);
+        }
+      });
+      if (!shown) out.appendChild(notice('', 'Nic vhodného jsem nenašel.' + (hidden ? ' (' + hidden + ' výsledků skrytých pravidly rodiče)' : '')));
+      else if (hidden) out.appendChild(h('p', { class: 'muted' }, [hidden + ' výsledků je skrytých pravidly rodiče.']));
+    }).catch(function (e) { out.textContent = ''; out.appendChild(notice('block', 'Hledání se nepovedlo: ' + e.message)); });
+  }
+  function card(m, noPlay) {
     return h('div', { class: 'card' }, [
       m.thumb ? h('img', { src: m.thumb, alt: '', loading: 'lazy' }) : h('div', { class: 'muted' }, ['(bez náhledu)']),
       h('strong', {}, [m.title || m.id]), h('span', { class: 'muted' }, [m.channel_title || '']),
-      h('a', { href: '#/watch/' + m.id + (m.is_short ? '?s=1' : ''), class: 'badge ok' }, ['Pustit'])
+      noPlay ? h('span', { class: 'badge' }, ['čeká na schválení']) : h('a', { href: '#/watch/' + m.id + (m.is_short ? '?s=1' : ''), class: 'badge ok' }, ['Pustit'])
     ]);
   }
   function renderFeed(grid) {

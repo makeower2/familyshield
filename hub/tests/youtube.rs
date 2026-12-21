@@ -24,7 +24,11 @@ async fn mock_upstream(hits: Arc<AtomicUsize>) -> String {
         if q.get("key").map(String::as_str) != Some("secret-key") || q.get("playlistId").map(String::as_str) != Some("UUgood") { return Err(StatusCode::FORBIDDEN); }
         Ok(Json(json!({"items":[{"contentDetails":{"videoId":"GOODVIDEO01"}},{"contentDetails":{"videoId":"GOODVIDEO02"}}]})))
     }
-    let app = Router::new().route("/videos", get(videos)).route("/channels", get(channels)).route("/playlistItems", get(playlist)).with_state(hits);
+    async fn search(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
+        if q.get("key").map(String::as_str) != Some("secret-key") || q.get("safeSearch").map(String::as_str) != Some("strict") || q.get("type").map(String::as_str) != Some("video") { return Err(StatusCode::FORBIDDEN); }
+        Ok(Json(json!({"items":[{"id":{"videoId":"SEARCHVID01"}},{"id":{"videoId":"SEARCHVID02"}}]})))
+    }
+    let app = Router::new().route("/search", get(search)).route("/videos", get(videos)).route("/channels", get(channels)).route("/playlistItems", get(playlist)).with_state(hits);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -104,7 +108,7 @@ fn limited(l: fs_hub::Limits, base: String) -> (Router, String) {
 
 #[tokio::test]
 async fn request_rate_limit_per_token() {
-    let l = fs_hub::Limits { req_per_min: 3, yt_per_token_hour: 100, yt_global_day: 100 };
+    let l = fs_hub::Limits { req_per_min: 3, yt_per_token_hour: 100, yt_global_day: 100, ..Default::default() };
     let (app, tok) = limited(l, "http://127.0.0.1:9".into());
     for _ in 0..3 {
         assert_eq!(req(&app, "/v1/policy", &tok).await.0, StatusCode::OK);
@@ -119,7 +123,7 @@ async fn request_rate_limit_per_token() {
 async fn youtube_upstream_budget_per_token_and_global_cache_hits_free() {
     let hits = Arc::new(AtomicUsize::new(0));
     let base = mock_upstream(hits.clone()).await;
-    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 2, yt_global_day: 100 };
+    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 2, yt_global_day: 100, ..Default::default() };
     let (app, tok) = limited(l, base.clone());
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
     // cache hits cost nothing, however many
@@ -131,10 +135,41 @@ async fn youtube_upstream_budget_per_token_and_global_cache_hits_free() {
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO03", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(hits.load(Ordering::SeqCst), before, "no upstream call once over budget");
     // global cap
-    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 100, yt_global_day: 1 };
+    let l = fs_hub::Limits { req_per_min: 1000, yt_per_token_hour: 100, yt_global_day: 1, ..Default::default() };
     let (app, tok) = limited(l, base);
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO02", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
     // uploads cost 2 units: exceeds a global budget of 1
     assert_eq!(req(&app, "/v1/youtube/uploads?channel=UCabcdefghijklmnopqrstuv", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn search_is_cached_validated_and_budgeted_separately() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits).await;
+    let (app, tok) = hub(Some("secret-key"), base).await;
+    let (st, j) = req(&app, "/v1/youtube/search?q=pohadky%20pro%20deti", &tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["ids"], json!(["SEARCHVID01", "SEARCHVID02"]));
+    assert_eq!(j["cached"], false);
+    // same query (case / spacing / diacritics folded) is served from cache and costs no budget
+    let (_, j2) = req(&app, "/v1/youtube/search?q=%20Pohádky%20%20PRO%20děti", &tok).await;
+    assert_eq!(j2["cached"], true);
+    assert_eq!(req(&app, "/v1/youtube/search?q=a", &tok).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(req(&app, "/v1/youtube/search?q=abc", "wrong").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn search_budget_is_separate_from_lookups() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits.clone()).await;
+    let l = fs_hub::Limits { req_per_min: 1000, search_per_token_hour: 2, ..Default::default() };
+    let (app, tok) = limited(l, base);
+    assert_eq!(req(&app, "/v1/youtube/search?q=one", &tok).await.0, StatusCode::OK);
+    assert_eq!(req(&app, "/v1/youtube/search?q=two", &tok).await.0, StatusCode::OK);
+    let before = hits.load(Ordering::SeqCst);
+    assert_eq!(req(&app, "/v1/youtube/search?q=three", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no upstream call once over budget");
+    // video lookups are unaffected by the exhausted search budget
+    assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
 }

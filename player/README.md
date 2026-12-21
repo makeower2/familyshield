@@ -25,3 +25,7 @@ Test: `cd hub && cargo build && cd ../player && NODE_PATH=$(npm root -g) node te
 ## Zablokovat i podobná videa (Hub)
 Rodič při zákazu videa (Žádosti → „Zakázat video…“, nebo Pravidla → „Zakázat video a podobná…“) vybere, co zablokovat navíc: celý kanál, štítky videa, slova z názvu, celou kategorii a/nebo „automaticky“ (štítky se uloží jako měkké; video se zablokuje, když sdílí aspoň N z nich, N = Nastavení, výchozí 3, 0 = vypnuto). Pravidlo štítek/slovo/kategorie blokuje i na schváleném kanálu; jen výslovné schválení konkrétního videa je přebije. Hub bere metadata (název, štítky, kategorie) sám ze své cache, zařízení je nemůže zamlčet; když je nezíská a pravidla podobnosti existují, video se nepřehraje automaticky (zeptá se rodiče).
 Omezení: je to heuristika z metadat YouTube. Mnoho videí štítky nemá, název může být zavádějící a kategorie je hrubá, takže nějaké podobné video projde a nevinné může být zablokováno. Slovo v názvu se hledá jako celé slovo (bez diakritiky a velikosti písmen). Posuzování AI (Claude) zatím neexistuje.
+
+
+## Hledání
+Na úvodní obrazovce je pole „Hledat videa“. Zařízení se ptá Hubu (`GET /v1/youtube/search`, YouTube `safeSearch=strict`, jen přehratelná videa). Výsledky jsou jen kandidáti: každý projde stejným rozhodnutím jako vložený odkaz, takže zablokovaná videa a jim podobná se nezobrazí a neznámá nabídnou „Požádat o schválení“. Jedno hledání stojí 100 jednotek denní kvóty YouTube; Hub proto má vlastní rozpočet (`FS_LIMIT_SEARCH_PER_TOKEN_HOUR`=20, `FS_LIMIT_SEARCH_GLOBAL_DAY`=90) a stejné dotazy drží hodinu v cache.
