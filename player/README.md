@@ -25,3 +25,21 @@ Test: `cd hub && cargo build && cd ../player && NODE_PATH=$(npm root -g) node te
 ## Zablokovat i podobná videa (Hub)
 Rodič při zákazu videa (Žádosti → „Zakázat video…“, nebo Pravidla → „Zakázat video a podobná…“) vybere, co zablokovat navíc: celý kanál, štítky videa, slova z názvu, celou kategorii a/nebo „automaticky“ (štítky se uloží jako měkké; video se zablokuje, když sdílí aspoň N z nich, N = Nastavení, výchozí 3, 0 = vypnuto). Pravidlo štítek/slovo/kategorie blokuje i na schváleném kanálu; jen výslovné schválení konkrétního videa je přebije. Hub bere metadata (název, štítky, kategorie) sám ze své cache, zařízení je nemůže zamlčet; když je nezíská a pravidla podobnosti existují, video se nepřehraje automaticky (zeptá se rodiče).
 Omezení: je to heuristika z metadat YouTube. Mnoho videí štítky nemá, název může být zavádějící a kategorie je hrubá, takže nějaké podobné video projde a nevinné může být zablokováno. Slovo v názvu se hledá jako celé slovo (bez diakritiky a velikosti písmen). Posuzování AI (Claude) zatím neexistuje.
+
+
+## Aplikace (co umí)
+Domů s doporučením, vyhledávání (pole nahoře; vložený odkaz na YouTube také funguje), detail videa s integrovaným přehráváním (oficiální YouTube IFrame Player), „Další videa“ a automatické pustení dalšího po konci (5 s odpočet, jde zrušit), stránky kanálů, seznamy oblíbených (♥, vlastní seznamy), historie sledování, doporučování a dětský režim.
+
+**Doporučování** je vlastní (YouTube „související videa“ už API nenabízí): schválené kanály + stejný kanál + štítky/název sledovaného videa + oblíbená témata z historie + populární. Každý kandidát pak projde politikou FamilyShield, takže zakázané a podobná videa se nezobrazí.
+
+**Dětský režim** (výchozí zapnutý): přehraje se jen to, co politika výslovně pustí; neznámé video nabídne „Požádat o schválení“. Rodič ho vypne v Rodič → Nastavení; zakázané zůstává zakázané i bez něj. Automatické hodnocení (`auto_verdict` v jádře) označí podle názvu a štítků explicitní obsah jako nevhodný a pochybný (horror, drogy…) jako „ptát se rodiče“; nikdy nic neoznačí jako bezpečné.
+
+**Seznamy, historie a režim** jsou uložené v zařízení (localStorage), ne v Hubu.
+
+## Testy
+- `tests/e2e-app.js`: celá aplikace proti skutečnému Hubu; YouTube = mock Data API a maketa IFrame API (ověřuje logiku aplikace, ne skutečné přehrání).
+- `tests/e2e-real-youtube.js`: skutečný YouTube přehrávač v aplikaci (potřebuje internet); ověřuje stav „hraje“ a běžící čas.
+- `tests/e2e-hub.js`, `tests/e2e.js`: pravidla, párování, schvalování, blokace podobných.
+
+## Hledání
+Zařízení se ptá Hubu (`GET /v1/youtube/search`, YouTube `safeSearch=strict`, jen přehratelná videa). Další endpointy: `/v1/youtube/popular`, `/v1/youtube/channel`. Jedno hledání stojí 100 jednotek denní kvóty YouTube; Hub proto má vlastní rozpočet (`FS_LIMIT_SEARCH_PER_TOKEN_HOUR`=20, `FS_LIMIT_SEARCH_GLOBAL_DAY`=90) a stejné dotazy drží hodinu v cache.

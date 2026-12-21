@@ -86,7 +86,7 @@
     return {
       pin: null, settings: { mode: 'allowlist', shorts: 'block', apiKey: '' },
       approved_channels: {}, blocked_channels: {}, approved_videos: {}, blocked_videos: {},
-      blocked_channel_names: [], queue: [], history: [], meta: {}, seeded: false
+      blocked_channel_names: [], queue: [], history: [], meta: {}, seeded: false, kids: true, lists: { 'Oblíbené': [] }, watched: [], chanNames: {}
     };
   }
   function load() {
@@ -202,69 +202,238 @@
   };
   function why(d) { return REASON[d.reason] || d.reason || ''; }
 
+  // ---------- katalog videí, doporučování ----------
+  var gone = {};
+  var VID = /^[A-Za-z0-9_-]{11}$/;
+  function kids() { return state.kids !== false; }
+  // V dětském režimu se přehraje jen to, co politika výslovně pustí; rodič (dětský režim vypnutý) smí i „neznámé“, nikdy ale zakázané.
+  function allowed(r) { return !!(r && r.meta && (r.d.decision === 'play' || (r.d.decision === 'ask' && !kids()))); }
+  function fresh(id) { return state.meta[id] && Date.now() - state.meta[id].at < 6 * 3600e3; }
+  function trimMeta() {
+    var ks = Object.keys(state.meta);
+    if (ks.length <= 400) return;
+    ks.sort(function (a, b) { return state.meta[a].at - state.meta[b].at; }).slice(0, ks.length - 400).forEach(function (k) { delete state.meta[k]; });
+  }
+  // Metadata po dávkách (až 50 videí = 1 volání API), ne po jednom.
+  function prefetch(ids) {
+    var need = [], seen = {};
+    ids.forEach(function (id) { if (VID.test(id) && !seen[id] && !gone[id] && !fresh(id)) { seen[id] = 1; need.push(id); } });
+    if (!need.length || MOCK) return Promise.resolve();
+    var chunks = [];
+    for (var i = 0; i < need.length; i += 50) chunks.push(need.slice(i, i + 50));
+    return Promise.all(chunks.map(function (c) {
+      var p = hubOn()
+        ? dev('GET', '/v1/youtube/videos?ids=' + encodeURIComponent(c.join(','))).then(function (j) { return (j && j.items) || {}; })
+        : api('videos', { part: 'snippet,contentDetails,status', id: c.join(',') }).then(function (j) { var o = {}; (j.items || []).forEach(function (it) { o[it.id] = toMeta(it, false); }); return o; });
+      return p.then(function (o) { c.forEach(function (id) { if (o[id]) state.meta[id] = { at: Date.now(), m: o[id] }; else gone[id] = 1; }); }, function () { /* jednotlivě to zkusí evaluate */ });
+    })).then(function () { trimMeta(); save(); });
+  }
+  function evalMany(ids) {
+    var u = [];
+    ids.forEach(function (id) { if (VID.test(id) && u.indexOf(id) < 0) u.push(id); });
+    return prefetch(u).then(function () { return Promise.all(u.map(function (id) { return evaluate(id, null); })); });
+  }
+  function popularIds() {
+    if (hubOn()) return dev('GET', '/v1/youtube/popular').then(function (j) { return j.ids || []; });
+    if (MOCK) return Promise.resolve((window.FS_MOCK_POPULAR || []).slice());
+    return api('videos', { part: 'id', chart: 'mostPopular', regionCode: 'CZ', maxResults: 30 }).then(function (j) { return (j.items || []).map(function (i) { return i.id; }); });
+  }
+  function channelInfo(id) {
+    if (hubOn()) return dev('GET', '/v1/youtube/channel?id=' + encodeURIComponent(id));
+    if (MOCK) { var c = (window.FS_MOCK_CHANNELS || {})[id]; return c ? Promise.resolve(c) : Promise.reject(new Error('kanál nenalezen')); }
+    return Promise.all([api('channels', { part: 'snippet', id: id }), uploads(id)]).then(function (a) {
+      var it = a[0].items && a[0].items[0]; if (!it) throw new Error('kanál nenalezen');
+      return { channel: { id: id, title: it.snippet.title, thumb: it.snippet.thumbnails && it.snippet.thumbnails.default && it.snippet.thumbnails.default.url, description: (it.snippet.description || '').slice(0, 300) }, ids: a[1] };
+    });
+  }
+  function noop() { return []; }
+  function topTags(n) {
+    var c = {};
+    (state.watched || []).slice(0, 15).forEach(function (w) { (w.tags || []).forEach(function (t) { t = t.toLowerCase(); c[t] = (c[t] || 0) + 1; }); });
+    return Object.keys(c).sort(function (a, b) { return c[b] - c[a]; }).slice(0, n);
+  }
+  function watchedIds() { var o = {}; (state.watched || []).forEach(function (w) { o[w.id] = 1; }); return o; }
+  // Vlastní doporučovač (YouTube už „související videa“ nenabízí): schválené kanály + stejný kanál + štítky/název
+  // sledovaného videa + oblíbená témata z historie + populární. Každý kandidát pak projde politikou FamilyShield.
+  function recommend(seed, limit) {
+    var cand = {}, jobs = [], pol = currentPolicy();
+    function add(ids, w) { (ids || []).forEach(function (id) { cand[id] = (cand[id] || 0) + w; }); }
+    Object.keys(pol.approved_channels || {}).forEach(function (c) { jobs.push(uploads(c).then(function (ids) { add(ids, 2); }, noop)); });
+    add(Array.isArray(pol.approved_videos) ? pol.approved_videos : [], 2);
+    var qs = [];
+    if (seed) {
+      jobs.push(uploads(seed.channel_id).then(function (ids) { add(ids, 4); }, noop));
+      qs.push((seed.tags || []).slice(0, 2).join(' ') || (seed.title || '').split(/\s+/).slice(0, 3).join(' '));
+    } else {
+      var tg = topTags(2); if (tg.length) qs.push(tg.join(' '));
+      jobs.push(popularIds().then(function (ids) { add(ids, 1); }, noop));
+    }
+    qs.forEach(function (q) { if (q.replace(/\s+/g, '').length >= 2) jobs.push(search(q).then(function (ids) { add(ids, 3); }, noop)); });
+    var seen = watchedIds(), want = {};
+    (seed ? seed.tags || [] : topTags(5)).forEach(function (t) { want[t.toLowerCase()] = 1; });
+    return Promise.all(jobs).then(function () {
+      var ids = Object.keys(cand).filter(function (id) { return !seed || id !== seed.id; });
+      return evalMany(ids);
+    }).then(function (rs) {
+      var out = rs.filter(allowed).map(function (r) {
+        var m = r.meta, sc = cand[m.id] || 0;
+        (m.tags || []).forEach(function (t) { if (want[t.toLowerCase()]) sc += 1; });
+        if (seed && m.channel_id === seed.channel_id) sc += 2;
+        if (seed && m.category_id && m.category_id === seed.category_id) sc += 1;
+        if (seen[m.id]) sc -= 3;
+        return { m: m, s: sc };
+      });
+      out.sort(function (a, b) { return b.s - a.s; });
+      return out.slice(0, limit || 12).map(function (x) { return x.m; });
+    });
+  }
+
+  // ---------- seznamy, historie ----------
+  function lists() { if (!state.lists) state.lists = { 'Oblíbené': [] }; return state.lists; }
+  function inList(name, id) { return (lists()[name] || []).indexOf(id) >= 0; }
+  function toggleList(name, id) {
+    var l = lists()[name] = lists()[name] || [], i = l.indexOf(id);
+    if (i >= 0) l.splice(i, 1); else l.unshift(id);
+    save();
+  }
+  function pushWatched(m) {
+    state.watched = (state.watched || []).filter(function (w) { return w.id !== m.id; });
+    state.watched.unshift({ id: m.id, title: m.title, channel_id: m.channel_id, channel_title: m.channel_title, thumb: m.thumb, tags: (m.tags || []).slice(0, 8), at: Date.now() });
+    state.watched = state.watched.slice(0, 100);
+    save();
+  }
+
   // ---------- obrazovky ----------
+  function dur(s) { if (s === null || s === undefined) return ''; var m = Math.floor(s / 60), x = s % 60; return (m >= 60 ? Math.floor(m / 60) + ':' + ('0' + (m % 60)).slice(-2) : m) + ':' + ('0' + x).slice(-2); }
+  function card(m, o) {
+    o = o || {};
+    var fav = h('button', { class: 'fav' + (inList('Oblíbené', m.id) ? ' on' : ''), title: 'Oblíbené', 'aria-label': 'Přidat do oblíbených', onclick: function (ev) { toggleList('Oblíbené', m.id); ev.currentTarget.classList.toggle('on'); } }, ['♥']);
+    var thumb = h('div', { class: 'thumb' }, [m.thumb ? h('img', { src: m.thumb, alt: '', loading: 'lazy' }) : h('div', { class: 'nothumb muted' }, ['bez náhledu']), m.seconds ? h('span', { class: 'dur' }, [dur(m.seconds)]) : h('span')]);
+    var link = o.noPlay ? thumb : h('a', { href: '#/watch/' + m.id + (m.is_short ? '?s=1' : ''), class: 'tl' }, [thumb]);
+    var kids_ = [link,
+      o.noPlay ? h('strong', {}, [m.title || m.id]) : h('a', { href: '#/watch/' + m.id + (m.is_short ? '?s=1' : ''), class: 'vt' }, [m.title || m.id]),
+      h('div', { class: 'meta' }, [m.channel_id ? h('a', { href: '#/channel/' + m.channel_id, class: 'ch' }, [m.channel_title || 'Kanál']) : h('span'), fav])];
+    if (o.noPlay) kids_.push(h('span', { class: 'badge' }, ['čeká na schválení']));
+    if (o.onRemove) kids_.push(btn('Odebrat ze seznamu', '', o.onRemove));
+    return h('div', { class: 'card vcard' }, kids_);
+  }
+  function section(title, ids_or_promise, emptyText, opt) {
+    var grid = h('div', { class: 'grid' }), out = h('div');
+    var sec = h('section', {}, [h('h2', {}, [title]), out, grid]);
+    out.appendChild(notice('', 'Načítám…'));
+    ids_or_promise.then(function (metas) {
+      out.textContent = '';
+      metas.forEach(function (m) { grid.appendChild(card(m, opt)); });
+      if (!metas.length) out.appendChild(h('p', { class: 'muted' }, [emptyText]));
+    }, function (e) { out.textContent = ''; out.appendChild(notice('block', 'Nepodařilo se načíst: ' + e.message)); });
+    return sec;
+  }
+  function allowedMetas(ids) { return evalMany(ids).then(function (rs) { return rs.filter(allowed).map(function (r) { return r.meta; }); }); }
+
   function viewHome() {
     setNav('home');
-    var input = h('input', { type: 'url', placeholder: 'Vlož odkaz na video z YouTube', 'aria-label': 'Odkaz na video', id: 'urlbox' });
-    var out = h('div', { id: 'result' });
-    var grid = h('div', { class: 'grid', id: 'feed' });
-    function go() {
+    var pol = currentPolicy(), chans = Object.keys(pol.approved_channels || {});
+    var secs = [];
+    if (hubOn() && hubStatus) secs.push(notice('block', hubStatus));
+    secs.push(section('Doporučeno', recommend(null, 12), 'Zatím nemám co doporučit. Rodič může schválit kanály v sekci Rodič.'));
+    if (chans.length) {
+      secs.push(h('h2', {}, ['Tvoje kanály']));
+      var row = h('div', { class: 'chips' });
+      chans.forEach(function (c) { row.appendChild(h('a', { href: '#/channel/' + c, class: 'chip' }, [(state.chanNames && state.chanNames[c]) || 'Kanál ' + c.slice(2, 8)])); });
+      secs.push(row);
+    }
+    secs.push(section('Populární', popularIds().then(allowedMetas), kids() ? 'V dětském režimu se zobrazí jen videa, která rodič schválil.' : 'Nic k zobrazení.'));
+    mount(secs);
+  }
+
+  function ask(meta, kind, slot) {
+    var done = function () { slot.textContent = ''; slot.appendChild(notice('ok', 'Žádost odeslána rodiči.')); };
+    var item = { id: meta.id, kind: kind || 'watch', title: meta.title, channel_id: meta.channel_id || '', channel_title: meta.channel_title || '', at: Date.now() };
+    if (hubOn()) { dev('POST', '/v1/approvals', { media_id: item.id, kind: item.kind, title: item.title, channel_id: item.channel_id, channel_title: item.channel_title }).then(done, function (e) { slot.textContent = ''; slot.appendChild(notice('block', 'Žádost se nepodařilo odeslat: ' + e.message)); }); return; }
+    if (!state.queue.some(function (q) { return q.id === item.id; })) state.queue.push(item);
+    save(); done();
+  }
+
+  function search(q) {
+    if (hubOn()) return dev('GET', '/v1/youtube/search?q=' + encodeURIComponent(q)).then(function (j) { return j.ids || []; });
+    if (MOCK) return Promise.resolve(((window.FS_MOCK_SEARCH || {})[q.toLowerCase()] || (window.FS_MOCK_SEARCH || {})['*'] || []).slice());
+    return api('search', { part: 'id', type: 'video', q: q, maxResults: 20, safeSearch: 'strict', videoEmbeddable: 'true' })
+      .then(function (j) { return (j.items || []).map(function (i) { return i.id && i.id.videoId; }).filter(Boolean); });
+  }
+  // Výsledky hledání jsou jen kandidáti: každý projde stejným rozhodnutím jako přehrání.
+  function viewSearch(q) {
+    setNav('home');
+    var out = h('div'), grid = h('div', { class: 'grid', id: 'results' });
+    mount([h('h1', {}, ['Hledání: ' + q]), out, grid]);
+    out.appendChild(notice('', 'Hledám…'));
+    search(q).then(evalMany).then(function (rs) {
       out.textContent = '';
-      var p = parseUrl(input.value);
-      if (p.error) { out.appendChild(notice('block', 'Tohle není platný odkaz na video z YouTube.')); return; }
-      evaluate(p.id, p.kind).then(function (r) { handleResult(p, r, out); });
-    }
-    mount([
-      h('h1', {}, ['Videa']),
-      hubOn() && hubStatus ? notice('block', hubStatus) : h('span'),
-      h('div', { class: 'row' }, [input, h('button', { class: 'primary', onclick: go, id: 'gobtn' }, ['Zkontrolovat'])]),
-      out,
-      h('h2', {}, ['Schválená videa']),
-      grid
-    ]);
-    renderFeed(grid);
+      var shown = 0, hidden = 0;
+      rs.forEach(function (r) {
+        if (!r.meta) return;
+        if (allowed(r)) { grid.appendChild(card(r.meta)); shown++; }
+        else if (r.d.decision === 'ask') {
+          shown++;
+          var slot = h('div'), c = card(r.meta, { noPlay: true });
+          c.appendChild(btn('Požádat o schválení', '', function () { slot.textContent = ''; ask(r.meta, 'watch', slot); }));
+          c.appendChild(slot); grid.appendChild(c);
+        } else hidden++;
+      });
+      if (!shown) out.appendChild(notice('', 'Nic vhodného jsem nenašel.' + (hidden ? ' (' + hidden + ' výsledků skrytých pravidly rodiče)' : '')));
+      else if (hidden) out.appendChild(h('p', { class: 'muted' }, [hidden + ' výsledků je skrytých pravidly rodiče.']));
+    }).catch(function (e) { out.textContent = ''; out.appendChild(notice('block', 'Hledání se nepovedlo: ' + e.message)); });
   }
-  function handleResult(p, r, out) {
-    var d = r.d, title = r.meta ? r.meta.title : p.id;
-    if (d.decision === 'play') { location.hash = '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : ''); return; }
-    if (d.decision === 'block') {
-      log({ id: p.id, title: title, decision: 'block', reason: d.reason });
-      out.appendChild(notice('block', 'Zablokováno. ' + why(d)));
-      return;
-    }
-    out.appendChild(notice('', 'Tohle video musí schválit rodič. ' + why(d)));
-    out.appendChild(h('button', { class: 'primary', onclick: function () {
-      var item = { id: p.id, kind: p.kind, title: title, channel_id: r.meta ? r.meta.channel_id : '', channel_title: r.meta ? r.meta.channel_title : '', at: Date.now() };
-      var done = function () { out.textContent = ''; out.appendChild(notice('ok', 'Žádost odeslána rodiči.')); };
-      if (hubOn()) {
-        dev('POST', '/v1/approvals', { media_id: item.id, kind: item.kind, title: item.title, channel_id: item.channel_id, channel_title: item.channel_title })
-          .then(done, function (e) { out.textContent = ''; out.appendChild(notice('block', 'Žádost se nepodařilo odeslat: ' + e.message)); });
-        return;
-      }
-      if (!state.queue.some(function (q) { return q.id === p.id; })) state.queue.push(item);
-      save(); done();
-    } }, ['Požádat o schválení']));
-  }
-  function card(m) {
-    return h('div', { class: 'card' }, [
-      m.thumb ? h('img', { src: m.thumb, alt: '', loading: 'lazy' }) : h('div', { class: 'muted' }, ['(bez náhledu)']),
-      h('strong', {}, [m.title || m.id]), h('span', { class: 'muted' }, [m.channel_title || '']),
-      h('a', { href: '#/watch/' + m.id + (m.is_short ? '?s=1' : ''), class: 'badge ok' }, ['Pustit'])
-    ]);
-  }
-  function renderFeed(grid) {
+
+  function viewChannel(id) {
+    setNav('home');
+    var head = h('div'), out = h('div'), grid = h('div', { class: 'grid', id: 'chanvideos' });
+    mount([head, out, grid]);
     var pol = currentPolicy();
-    var ids = Array.isArray(pol.approved_videos) ? pol.approved_videos.slice() : [];
-    var chans = Object.keys(pol.approved_channels || {});
-    var all = ids.slice();
-    Promise.all(chans.map(function (c) { return uploads(c).catch(function () { return []; }); })).then(function (lists) {
-      lists.forEach(function (l) { l.forEach(function (id) { if (all.indexOf(id) < 0) all.push(id); }); });
-      return Promise.all(all.map(function (id) { return evaluate(id, null).then(function (r) { return r; }); }));
-    }).then(function (rs) {
-      var shown = 0;
-      rs.forEach(function (r) { if (r.d.decision === 'play' && r.meta) { grid.appendChild(card(r.meta)); shown++; } });
-      if (!shown) grid.appendChild(h('p', { class: 'muted' }, ['Zatím tu nic není. Rodič může schválit kanály a videa v sekci Rodič.']));
+    var blocked = (pol.blocked_channels || []).indexOf(id) >= 0;
+    var approved = !!(pol.approved_channels && pol.approved_channels[id] !== undefined);
+    out.appendChild(notice('', 'Načítám…'));
+    channelInfo(id).then(function (j) {
+      var c = j.channel || {};
+      state.chanNames = state.chanNames || {}; if (c.title) { state.chanNames[id] = c.title; save(); }
+      head.appendChild(h('div', { class: 'chhead' }, [c.thumb ? h('img', { src: c.thumb, alt: '', class: 'chav' }) : h('span'),
+        h('div', {}, [h('h1', {}, [c.title || 'Kanál']), blocked ? h('span', { class: 'badge no' }, ['zakázaný kanál']) : approved ? h('span', { class: 'badge ok' }, ['schválený rodičem']) : h('span', { class: 'badge' }, ['neschválený']),
+          h('p', { class: 'muted' }, [c.description || ''])])]));
+      if (blocked) { out.textContent = ''; out.appendChild(notice('block', 'Tento kanál zakázal rodič.')); return null; }
+      return evalMany(j.ids || []).then(function (rs) {
+        out.textContent = '';
+        var n = 0, asks = 0;
+        rs.forEach(function (r) {
+          if (allowed(r)) { grid.appendChild(card(r.meta)); n++; }
+          else if (r.meta && r.d.decision === 'ask') {
+            asks++; var slot = h('div'), cc = card(r.meta, { noPlay: true });
+            cc.appendChild(btn('Požádat o schválení', '', function () { slot.textContent = ''; ask(r.meta, 'watch', slot); })); cc.appendChild(slot); grid.appendChild(cc);
+          }
+        });
+        if (!n && !asks) out.appendChild(notice('', 'Na tomto kanálu není nic, co by šlo přehrát.'));
+      });
+    }).catch(function (e) { out.textContent = ''; out.appendChild(notice('block', 'Kanál se nepodařilo načíst: ' + e.message)); });
+  }
+
+  function viewFavorites() {
+    setNav('fav');
+    var body = h('div'), name = h('input', { type: 'text', placeholder: 'Název nového seznamu', 'aria-label': 'Název seznamu', id: 'newlist' });
+    function create() { var n = name.value.trim().slice(0, 40); if (!n || lists()[n]) return; lists()[n] = []; save(); viewFavorites(); }
+    mount([h('h1', {}, ['Oblíbená videa']), h('div', { class: 'row' }, [name, btn('Vytvořit seznam', 'primary', create)]), body]);
+    Object.keys(lists()).forEach(function (ln) {
+      var ids = lists()[ln].slice();
+      var sec = section(ln + ' (' + ids.length + ')', allowedMetas(ids), 'Seznam je prázdný. Videa přidáš tlačítkem ♥.');
+      body.appendChild(sec);
+      if (ln !== 'Oblíbené') body.appendChild(btn('Smazat seznam „' + ln + '“', 'bad', function () { delete lists()[ln]; save(); viewFavorites(); }));
     });
+  }
+  function viewHistory() {
+    setNav('hist');
+    var w = (state.watched || []).slice();
+    var sec = section('Historie sledování', allowedMetas(w.map(function (x) { return x.id; })).then(function (ms) {
+      var by = {}; ms.forEach(function (m) { by[m.id] = m; });
+      return w.map(function (x) { return by[x.id]; }).filter(Boolean);
+    }), 'Zatím jsi nic nesledoval.');
+    mount([sec, h('p', {}, [btn('Smazat historii sledování', 'bad', function () { state.watched = []; save(); viewHistory(); })])]);
   }
 
   var ytReady = null;
@@ -272,31 +441,62 @@
     if (ytReady) return ytReady;
     ytReady = new Promise(function (resolve, reject) {
       if (window.YT && window.YT.Player) return resolve();
-      var t = setTimeout(function () { reject(new Error('timeout')); }, 8000);
+      var t = setTimeout(function () { reject(new Error('timeout')); }, 10000);
       window.onYouTubeIframeAPIReady = function () { clearTimeout(t); resolve(); };
       var s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; s.onerror = function () { clearTimeout(t); reject(new Error('load')); };
       document.head.appendChild(s);
     });
     return ytReady;
   }
+  var nextTimer = null;
   function viewWatch(id, isShort) {
     setNav('home');
-    var box = h('div', { id: 'player' });
-    var msg = h('div');
-    mount([h('h1', {}, ['Přehrávání']), msg, box, h('p', {}, [h('a', { href: '#/' }, ['← Zpět na seznam'])])]);
+    if (nextTimer) { clearInterval(nextTimer); nextTimer = null; }
+    var box = h('div', { id: 'player' }), msg = h('div', { id: 'watchmsg' }), info = h('div'), side = h('div', { class: 'side' });
+    mount([h('div', { class: 'watch' }, [h('div', { class: 'main' }, [box, info, msg]), side])]);
+    var nextList = [];
+    function goNext() { if (nextList.length) location.hash = '#/watch/' + nextList[0].id + (nextList[0].is_short ? '?s=1' : ''); }
+    function ended() {
+      if (!nextList.length) { msg.appendChild(notice('ok', 'Konec videa. Nemám další vhodné video.')); return; }
+      var left = 5, cancel = null, n = notice('ok', '');
+      n.id = 'nextnotice';
+      function paint() { n.textContent = 'Další video za ' + left + ' s: ' + nextList[0].title + ' '; n.appendChild(btn('Zrušit', '', function () { clearInterval(nextTimer); nextTimer = null; n.textContent = 'Automatické přehrání zrušeno.'; })); n.appendChild(btn('Pustit hned', 'primary', goNext)); }
+      paint(); msg.appendChild(n);
+      nextTimer = setInterval(function () { left--; if (left <= 0) { clearInterval(nextTimer); nextTimer = null; goNext(); } else paint(); }, 1000);
+    }
+    window.__fsEnded = ended;
     evaluate(id, isShort ? 'shorts' : null).then(function (r) {
-      if (r.d.decision !== 'play') { box.remove(); msg.appendChild(notice('block', 'Toto video nelze přehrát. ' + why(r.d))); log({ id: id, title: r.meta ? r.meta.title : id, decision: r.d.decision, reason: r.d.reason }); return; }
-      if (r.meta) msg.appendChild(h('p', {}, [h('strong', {}, [r.meta.title]), ' ', h('span', { class: 'muted' }, [r.meta.channel_title || '']),
-        r.meta.made_for_kids ? h('span', { class: 'badge', title: 'Štítek nastavuje autor videa; není zárukou bezpečí.' }, ['štítek „pro děti“ od autora – není záruka']) : '']));
-      log({ id: id, title: r.meta ? r.meta.title : id, decision: 'play', reason: '' });
+      if (!allowed(r) && r.d.decision === 'ask') {
+        var am = r.meta || { id: id, title: id };
+        box.remove(); msg.appendChild(notice('', 'Tohle video musí schválit rodič. ' + why(r.d)));
+        var slot0 = h('div'); msg.appendChild(btn('Požádat o schválení', 'primary', function () { slot0.textContent = ''; ask(am, isShort ? 'shorts' : 'watch', slot0); })); msg.appendChild(slot0); return;
+      }
+      if (!allowed(r)) { box.remove(); msg.appendChild(notice('block', 'Toto video nelze přehrát. ' + why(r.d))); log({ id: id, title: r.meta ? r.meta.title : id, decision: r.d.decision, reason: r.d.reason }); return; }
+      var m = r.meta;
+      var sel = h('select', { id: 'addlist', 'aria-label': 'Přidat do seznamu' }, Object.keys(lists()).map(function (n) { return h('option', { value: n }, [n]); }));
+      var favb = h('button', { class: 'fav big' + (inList('Oblíbené', id) ? ' on' : ''), id: 'favbtn', onclick: function (ev) { toggleList('Oblíbené', id); ev.currentTarget.classList.toggle('on'); } }, ['♥ Oblíbené']);
+      info.appendChild(h('h1', { id: 'vtitle' }, [m.title]));
+      info.appendChild(h('div', { class: 'row' }, [h('a', { href: '#/channel/' + m.channel_id, class: 'ch' }, [m.channel_title || 'Kanál']), favb, sel,
+        btn('Přidat do seznamu', '', function () { if (!inList(sel.value, id)) toggleList(sel.value, id); msg.appendChild(notice('ok', 'Přidáno do seznamu „' + sel.value + '“.')); }),
+        btn('Další video ▶', 'primary', goNext)]));
+      if (m.made_for_kids) info.appendChild(h('p', {}, [h('span', { class: 'badge', title: 'Štítek nastavuje autor videa; není zárukou bezpečí.' }, ['štítek „pro děti“ od autora – není záruka'])]));
+      pushWatched(m);
+      log({ id: id, title: m.title, decision: 'play', reason: '' });
+      side.appendChild(h('h2', {}, ['Další videa']));
+      var sl = h('div', { id: 'sidelist' }, [notice('', 'Načítám…')]); side.appendChild(sl);
+      recommend(m, 10).then(function (ms) {
+        sl.textContent = ''; nextList = ms.filter(function (x) { return x.id !== id; });
+        if (!ms.length) sl.appendChild(h('p', { class: 'muted' }, ['Žádná další vhodná videa.']));
+        ms.forEach(function (x) { sl.appendChild(card(x)); });
+      });
       if (MOCK) { box.setAttribute('data-mock-player', id); return; }
       loadYT().then(function () {
-        new window.YT.Player('player', {
+        window.__fsPlayer = new window.YT.Player('player', {
           videoId: id, width: '100%', height: '100%',
           playerVars: { autoplay: 1, rel: 0, playsinline: 1, modestbranding: 1, origin: location.origin },
           events: {
-            onStateChange: function (e) { if (e.data === 0) msg.appendChild(notice('ok', 'Konec videa. Další se samo nepustí.')); },
-            onError: function (e) { msg.appendChild(notice('block', 'Video nelze přehrát (autor zakázal vložení nebo je nedostupné). Kód ' + e.data + '.')); }
+            onStateChange: function (e) { if (e.data === 0) ended(); },
+            onError: function (e) { msg.appendChild(notice('block', 'Video nelze přehrát (autor zakázal vložení nebo je nedostupné). Kód ' + e.data + '.')); if (nextList.length) msg.appendChild(btn('Zkusit další video', 'primary', goNext)); }
           }
         });
       }).catch(function () { box.remove(); msg.appendChild(notice('block', 'Přehrávač YouTube se nepodařilo načíst. Zkontroluj připojení.')); });
@@ -398,13 +598,19 @@
     });
     body.appendChild(t);
   }
+function kidsToggle() {
+    var cb = h('input', { type: 'checkbox', id: 'kidsmode' }); cb.checked = kids();
+    cb.onchange = function () { state.kids = cb.checked; save(); setKidsBadge(); };
+    return h('p', {}, [h('label', {}, [cb, ' Dětský režim (přehrají se jen schválená videa; vypnutím rodič smí i neposouzená, zakázaná zůstanou zakázaná)'])]);
+  }
+  function setKidsBadge() { var b = document.getElementById('kidsbadge'); if (b) { b.textContent = kids() ? 'Dětský režim' : 'Režim rodiče'; b.className = 'badge ' + (kids() ? 'ok' : 'no'); } }
   function tabSettings(body) {
     var mode = h('select', { id: 'mode' }, [h('option', { value: 'allowlist' }, ['Jen schválené (doporučeno pro mladší děti)']), h('option', { value: 'filtered' }, ['Filtrováno (neznámé se ptá rodiče)'])]);
     var shorts = h('select', { id: 'shorts' }, [h('option', { value: 'block' }, ['Shorts vypnuté']), h('option', { value: 'approved_only' }, ['Shorts jen u schválených kanálů']), h('option', { value: 'allow' }, ['Shorts povolené (filtrované)'])]);
     mode.value = state.settings.mode; shorts.value = state.settings.shorts;
     var key = h('input', { type: 'password', placeholder: 'Klíč YouTube Data API v3', id: 'apikey', value: state.settings.apiKey });
     body.appendChild(h('div', {}, [
-      h('p', {}, ['Režim: ']), mode, h('p', {}, ['Shorts: ']), shorts,
+      kidsToggle(), h('p', {}, ['Režim: ']), mode, h('p', {}, ['Shorts: ']), shorts,
       h('p', { class: 'notice' }, ['Klíč API je v prototypu uložen v tomto prohlížeči. V hotovém systému bude uložen jen na Hubu.']), key,
       h('p', {}, [btn('Uložit', 'primary', function () { state.settings.mode = mode.value; state.settings.shorts = shorts.value; state.settings.apiKey = key.value.trim(); save(); viewParent('settings'); })]),
       h('p', { class: 'muted' }, ['Označení „pro děti“ od autora videa se nikdy nepočítá jako záruka bezpečí.']),
@@ -547,7 +753,7 @@
     var simMin = h('select', { id: 'hsimmin' }, [['0', 'Vypnuto'], ['2', '2 shodné štítky'], ['3', '3 shodné štítky (výchozí)'], ['4', '4 shodné štítky'], ['5', '5 shodných štítků']].map(function (o) { return h('option', { value: o[0] }, [o[1]]); }));
     var c = hubCfg(), out = h('div');
     par('GET', '/v1/policy').then(function (p) { mode.value = p.mode; shorts.value = p.shorts; simMin.value = String(p.soft_min === undefined ? 3 : p.soft_min); }, fail);
-    body.appendChild(h('div', {}, [h('p', {}, ['Režim:']), mode, h('p', {}, ['Shorts:']), shorts,
+    body.appendChild(h('div', {}, [kidsToggle(), h('p', {}, ['Režim:']), mode, h('p', {}, ['Shorts:']), shorts,
       h('p', {}, ['Podobná videa (automaticky): zablokovat video, které sdílí tolik štítků s již zablokovanými:']), simMin,
       h('p', {}, [btn('Uložit pravidla', 'primary', function () { par('PUT', '/v1/settings', { mode: mode.value, shorts: shorts.value, similar_min: parseInt(simMin.value, 10) }).then(function () { viewParentHub('settings'); }, fail); })]),
       h('h2', {}, ['Toto zařízení']),
@@ -568,11 +774,27 @@
     if (hash === '#/hub') return hubLoginView();
     var m = /^#\/watch\/([A-Za-z0-9_-]{11})(\?s=1)?$/.exec(hash);
     if (m) return viewWatch(m[1], !!m[2]);
+    var c = /^#\/channel\/(UC[A-Za-z0-9_-]{22})$/.exec(hash);
+    if (c) return viewChannel(c[1]);
+    var q = /^#\/search\/(.+)$/.exec(hash);
+    if (q) { var qq = ''; try { qq = decodeURIComponent(q[1]); } catch (e) { qq = q[1]; } return viewSearch(qq); }
+    if (hash === '#/favorites') return viewFavorites();
+    if (hash === '#/history') return viewHistory();
     if (hash.indexOf('#/parent') === 0) return viewParent();
     viewHome();
   }
   window.addEventListener('hashchange', route);
+  var sf = document.getElementById('hsearch');
+  if (sf) sf.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var v = document.getElementById('hq').value.trim();
+    if (!v) return;
+    var p = /youtu/i.test(v) ? parseUrl(v) : { error: 1 };
+    location.hash = p.error ? '#/search/' + encodeURIComponent(v) : '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : '');
+  });
+  window.addEventListener('hashchange', setKidsBadge);
   window.__fs = { decide: function (v) { return decide(v); }, state: function () { return state; } }; // pro testy
   load();
+  setKidsBadge();
   loadCore().then(function () { return hubOn() ? null : seed(); }).then(route).catch(function (e) { mount([notice('block', 'Nepodařilo se spustit: ' + e.message)]); });
 })();

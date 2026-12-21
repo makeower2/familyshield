@@ -251,7 +251,8 @@ impl MediaPolicy {
         if let Some(reason) = self.similar_block(v) {
             return Decision::Block(reason);
         }
-        let verdict = v.verdict.unwrap_or(ContentVerdict::Unknown);
+        // No external classifier verdict: fall back to the built-in text screen (title + tags).
+        let verdict = v.verdict.unwrap_or_else(|| auto_verdict(v));
         if verdict >= ContentVerdict::Inappropriate {
             return Decision::Block("classified inappropriate");
         }
@@ -287,10 +288,51 @@ impl MediaPolicy {
     }
 }
 
+/// Whole words (folded) that make a video explicit: blocked automatically.
+const EXPLICIT: &[&str] = &["porno", "porn", "xxx", "18+", "nsfw", "erotika", "erotic", "hardcore porn", "nahe", "nude", "sexualni"];
+/// Whole words that make a video questionable: never auto-played, the parent decides.
+const QUESTIONABLE: &[&str] = &[
+    "horror", "hruza", "creepy", "gore", "scary", "vrazda", "vrazdy", "murder", "zabit", "krev", "blood", "drogy", "drugs", "alkohol",
+    "alcohol", "kasino", "casino", "sazky", "gambling", "zbran", "gun", "kill", "killing", "sebevrazda", "suicide", "torture", "muceni",
+];
+
+/// Cheap, transparent text screen used when no classifier verdict is supplied. It is a first filter only:
+/// it can miss things (then the video is merely `Unknown`, which still needs approval) and it can flag
+/// innocent titles (then the parent decides). It never marks anything `Safe`.
+pub fn auto_verdict(v: &VideoInfo) -> ContentVerdict {
+    let mut text = v.title.clone().unwrap_or_default();
+    for t in &v.tags {
+        text.push(' ');
+        text.push_str(t);
+    }
+    let padded = format!(" {} ", fold_text(&text));
+    let hit = |list: &[&str]| list.iter().any(|w| padded.contains(&format!(" {w} ")));
+    if hit(EXPLICIT) {
+        ContentVerdict::Inappropriate
+    } else if hit(QUESTIONABLE) {
+        ContentVerdict::Suspicious
+    } else {
+        ContentVerdict::Unknown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ContentVerdict::*;
+
+    #[test]
+    fn auto_verdict_screens_titles_and_tags() {
+        let mk = |t: &str, tags: &[&str]| VideoInfo { id: "x".into(), channel_id: "c".into(), channel_title: None, is_short: false, verdict: None, title: Some(t.into()), tags: tags.iter().map(|s| s.to_string()).collect(), category_id: None };
+        assert_eq!(auto_verdict(&mk("Pohádka o kuřátku", &["pohádka"])), Unknown);
+        assert_eq!(auto_verdict(&mk("Scary HORROR hra!", &[])), Suspicious);
+        assert_eq!(auto_verdict(&mk("Hra", &["XXX"])), Inappropriate);
+        assert_eq!(auto_verdict(&mk("Pornografie? ne, grafika", &[])), Unknown); // whole words only
+        let mut p = MediaPolicy::new(Mode::Filtered, ShortsPolicy::AllowFiltered);
+        p.approved_channels.insert("c".into(), false);
+        assert_eq!(p.decide(&mk("Horror pohádka", &[])), Decision::AskParent("suspicious"));
+        assert_eq!(p.decide(&mk("xxx", &[])), Decision::Block("classified inappropriate"));
+    }
 
     #[test]
     fn parses_urls_including_owner_seeds() {
