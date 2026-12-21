@@ -1,3 +1,6 @@
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -25,7 +28,7 @@ val copyPlayer = tasks.register<Copy>("copyPlayer") {
     // Visible build stamp (git commit + build time) so it is obvious which version is installed.
     doLast {
         val sha = try { ProcessBuilder("git", "rev-parse", "--short", "HEAD").directory(rootDir).start().inputStream.bufferedReader().readText().trim() } catch (e: Exception) { "?" }
-        val at = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("d.M. HH:mm"))
+        val at = LocalDateTime.now().format(DateTimeFormatter.ofPattern("d.M. HH:mm"))
         layout.buildDirectory.file("generated/player-assets/player/version.txt").get().asFile.writeText("$sha · $at")
     }
 }
