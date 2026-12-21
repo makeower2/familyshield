@@ -25,7 +25,9 @@ const yt = http.createServer((q, r) => {
   r.writeHead(404); r.end('{}');
 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o) { window.__yt.push({ el: el, videoId: o.videoId, vars: o.playerVars }); window.__ytEvents = o.events; } };
+const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o) { window.__yt.push({ el: el, videoId: o.videoId, vars: o.playerVars }); window.__ytEvents = o.events;
+    this.getVideoData = function () { return { video_id: window.__curVid || o.videoId }; }; this.pauseVideo = function () {}; this.loadVideoById = function (v) { window.__loaded = v; window.__curVid = v; };
+    setTimeout(function () { o.events && o.events.onReady && o.events.onReady(); }, 20); } };
   setTimeout(function () { window.onYouTubeIframeAPIReady && window.onYouTubeIframeAPIReady(); }, 10);`;
 (async () => {
   const db = path.join(os.tmpdir(), `fs-app-${process.pid}.db`); for (const f of [db, db + '-wal', db + '-shm']) fs.rmSync(f, { force: true });
@@ -85,6 +87,15 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     assert.ok(!(await titles('#sideres')).includes('Skibidi mix'), 'search at the video hides blocked relatives');
     assert.strictEqual(await pg.locator('#vtitle').innerText(), 'Pohádka o kuřátku', 'still on the same video');
     await shot('3-detail');
+    // YouTube's own in-player suggestions: a blocked one is refused and the original video restored; an allowed one opens in the app
+    await pg.evaluate(() => { window.__curVid = 'Skibidi0001'; });
+    await pg.waitForSelector('#watchmsg >> text=Toto video nelze přehrát');
+    assert.strictEqual(await pg.evaluate(() => window.__loaded), 'Pohadka0001', 'original video restored after a blocked suggestion');
+    await pg.evaluate(() => { window.__curVid = 'Pohadka0002'; });
+    await pg.waitForFunction(() => /#\/watch\/Pohadka0002/.test(location.hash));
+    await pg.waitForSelector('#vtitle:has-text("Pohádka o myšce")');
+    await pg.evaluate(() => { window.__curVid = undefined; }); await pg.goBack();
+    await pg.waitForSelector('#vtitle:has-text("Pohádka o kuřátku")'); await pg.waitForSelector('#sidelist .vcard');
     // the side list is clickable (thumbnail and title) and opens that video
     const sideFirst = await pg.locator('#sidelist a.vt').first().innerText();
     await pg.locator('#sidelist .tl').first().scrollIntoViewIfNeeded();

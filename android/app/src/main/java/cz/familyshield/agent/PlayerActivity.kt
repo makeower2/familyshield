@@ -107,7 +107,7 @@ class PlayerActivity : Activity() {
             }
             override fun onHideCustomView() { leaveFullscreen() }
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
-                if (debuggable) Log.d("FsPlayer", "${m.message()} (${m.sourceId().substringAfterLast('/')}:${m.lineNumber()})")
+                if (debuggable && !m.message().startsWith("Mixed Content")) Log.d("FsPlayer", "${m.message()} (${m.sourceId().substringAfterLast('/')}:${m.lineNumber()})")
                 return true
             }
         }

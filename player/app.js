@@ -212,8 +212,9 @@
   function setNav(n) { updateNav(); Array.prototype.forEach.call(document.querySelectorAll('nav a'), function (a) { a.classList.toggle('on', a.getAttribute('data-nav') === n); }); }
 
   // ---------- rozhodnutí o videu ----------
-  function evaluate(id, kind) {
-    return getMeta(id, kind === 'shorts').catch(function () { return null; }).then(function (m) {
+  function evaluate(id, kind, noFetch) {
+    var mp = noFetch ? Promise.resolve(state.meta[id] ? state.meta[id].m : null) : getMeta(id, kind === 'shorts');
+    return mp.catch(function () { return null; }).then(function (m) {
       if (!m) {
         // bez metadat: jen seznamy rodiče rozhodnou; jinak se ptáme (neznámé = nikdy automaticky přehrát)
         var d0 = decide({ id: id, channel_id: '', is_short: kind === 'shorts', verdict: null });
@@ -265,7 +266,7 @@
   function evalMany(ids) {
     var u = [];
     ids.forEach(function (id) { if (VID.test(id) && u.indexOf(id) < 0) u.push(id); });
-    return prefetch(u).then(function () { return Promise.all(u.map(function (id) { return evaluate(id, null); })); });
+    return prefetch(u).then(function () { return Promise.all(u.map(function (id) { return evaluate(id, null, !MOCK); })); });
   }
   function popularIds() {
     if (hubOn()) return dev('GET', '/v1/youtube/popular').then(function (j) { return j.ids || []; });
@@ -292,7 +293,10 @@
   function recommend(seed, limit) {
     var cand = {}, jobs = [], pol = currentPolicy();
     function add(ids, w) { (ids || []).forEach(function (id) { cand[id] = (cand[id] || 0) + w; }); }
-    Object.keys(pol.approved_channels || {}).forEach(function (c) { jobs.push(uploads(c).then(function (ids) { add(ids, 2); }, noop)); });
+    // Z velkého počtu povolených kanálů se při každém načtení vezme náhodných 6 (šetří kvótu YouTube), další příště.
+    var chs = Object.keys(pol.approved_channels || {});
+    for (var i = chs.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), t = chs[i]; chs[i] = chs[j]; chs[j] = t; }
+    chs.slice(0, 6).forEach(function (c) { jobs.push(uploads(c).then(function (ids) { add(ids, 2); }, noop)); });
     add(Array.isArray(pol.approved_videos) ? pol.approved_videos : [], 2);
     var qs = [];
     if (seed) {
@@ -508,13 +512,29 @@
     });
     return ytReady;
   }
-  var nextTimer = null;
+  var nextTimer = null, foreignTimer = null;
   function viewWatch(id, isShort) {
     setNav('home');
     if (nextTimer) { clearInterval(nextTimer); nextTimer = null; }
     var box = h('div', { id: 'player' }), msg = h('div', { id: 'watchmsg' }), info = h('div'), side = h('div', { class: 'side' });
     mount([h('div', { class: 'watch' }, [h('div', { class: 'main' }, [box, info, msg]), side])]);
-    var nextList = [], nextReady = false, waitEnd = false;
+    var nextList = [], nextReady = false, waitEnd = false, foreignBusy = false;
+    if (foreignTimer) clearInterval(foreignTimer);
+    // Přehrávač YouTube má vlastní návrhy videí (jen ze stejného kanálu). Když se v něm pustí jiné video, projde politikou FamilyShield.
+    function checkForeign() {
+      try {
+        var pl = window.__fsPlayer, d = pl && pl.getVideoData && pl.getVideoData();
+        if (!d || !d.video_id || d.video_id === id || foreignBusy) return;
+        foreignBusy = true; pl.pauseVideo();
+        var fid = d.video_id;
+        evaluate(fid, null).then(function (r) {
+          if (allowed(r)) { location.hash = '#/watch/' + fid + (r.meta && r.meta.is_short ? '?s=1' : ''); return; }
+          msg.appendChild(notice('block', 'Toto video nelze přehrát. ' + why(r.d)));
+          try { pl.loadVideoById(id); } catch (e) { /* přehrávač zanikl */ }
+          foreignBusy = false;
+        });
+      } catch (e) { /* přehrávač ještě není připravený */ }
+    }
     function goNext() { if (nextList.length) location.hash = '#/watch/' + nextList[0].id + (nextList[0].is_short ? '?s=1' : ''); }
     function ended() {
       if (!autoNext()) { msg.appendChild(notice('ok', 'Konec videa. Automatické přehrání dalšího je vypnuté.')); return; }
@@ -574,7 +594,8 @@
           videoId: id, width: '100%', height: '100%',
           playerVars: { autoplay: 1, rel: 0, playsinline: 1, modestbranding: 1, origin: location.origin },
           events: {
-            onStateChange: function (e) { if (window.FsVideo) window.FsVideo.setPlaying(e.data === 1 || e.data === 3); if (e.data === 0) ended(); },
+            onReady: function () { foreignTimer = setInterval(checkForeign, 1200); },
+            onStateChange: function (e) { checkForeign(); if (window.FsVideo) window.FsVideo.setPlaying(e.data === 1 || e.data === 3); if (e.data === 0) ended(); },
             onError: function (e) { msg.appendChild(notice('block', 'Video nelze přehrát (autor zakázal vložení nebo je nedostupné). Kód ' + e.data + '.')); if (nextList.length) { msg.appendChild(btn('Zkusit další video', 'primary', goNext)); if (autoNext()) setTimeout(goNext, 4000); } }
           }
         });
@@ -870,6 +891,7 @@ function kidsToggle() {
   // ---------- router ----------
   function route() {
     var hash = location.hash || '#/';
+    if (foreignTimer && !/^#\/watch\//.test(hash)) { clearInterval(foreignTimer); foreignTimer = null; }
     if (hubOn() && !window.__fsFresh) { return refreshPolicy().then(function () { window.__fsFresh = true; try { route(); } finally { window.__fsFresh = false; } }); }
     if (hash === '#/hub') return hubLoginView();
     var m = /^#\/watch\/([A-Za-z0-9_-]{11})(\?s=1)?$/.exec(hash);

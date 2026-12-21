@@ -39,7 +39,7 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
-        Limits { req_per_min: 120, yt_per_token_hour: 60, yt_global_day: 3000, search_per_token_hour: 20, search_global_day: 90 }
+        Limits { req_per_min: 120, yt_per_token_hour: 300, yt_global_day: 3000, search_per_token_hour: 20, search_global_day: 90 }
     }
 }
 impl Limits {
