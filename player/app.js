@@ -555,13 +555,14 @@
         if (!ms.length) sl.appendChild(h('p', { class: 'muted' }, ['Žádná další vhodná videa.']));
         ms.forEach(function (x) { sl.appendChild(card(x)); });
       }, function () { nextReady = true; sl.textContent = ''; if (waitEnd) { waitEnd = false; ended(); } });
+      if (window.FsVideo && window.FsVideo.canPip()) info.appendChild(h('p', {}, [btn('Minimalizovat do okna ⧉', '', function () { window.FsVideo.enterPip(); })]));
       if (MOCK) { box.setAttribute('data-mock-player', id); return; }
       loadYT().then(function () {
         window.__fsPlayer = new window.YT.Player('player', {
           videoId: id, width: '100%', height: '100%',
           playerVars: { autoplay: 1, rel: 0, playsinline: 1, modestbranding: 1, origin: location.origin },
           events: {
-            onStateChange: function (e) { if (e.data === 0) ended(); },
+            onStateChange: function (e) { if (window.FsVideo) window.FsVideo.setPlaying(e.data === 1 || e.data === 3); if (e.data === 0) ended(); },
             onError: function (e) { msg.appendChild(notice('block', 'Video nelze přehrát (autor zakázal vložení nebo je nedostupné). Kód ' + e.data + '.')); if (nextList.length) { msg.appendChild(btn('Zkusit další video', 'primary', goNext)); if (autoNext()) setTimeout(goNext, 4000); } }
           }
         });
@@ -881,6 +882,9 @@ function kidsToggle() {
     location.hash = p.error ? '#/search/' + encodeURIComponent(v) : '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : '');
   });
   window.addEventListener('hashchange', setKidsBadge);
+  // volá aplikace (Android): obraz v okně nad plochou / pauza, když aplikace není vidět (YouTube zakazuje přehrávání na pozadí)
+  window.__fsPip = function (on) { document.body.classList.toggle('pip', !!on); };
+  window.__fsBackground = function () { try { if (window.__fsPlayer && window.__fsPlayer.pauseVideo) window.__fsPlayer.pauseVideo(); } catch (e) { /* přehrávač není načten */ } };
   var lo = document.getElementById('lockout');
   if (lo) lo.addEventListener('click', function (ev) { ev.preventDefault(); sessionStorage.removeItem('fs_ptoken'); unlockedUntil = 0; location.hash = '#/'; updateNav(); });
   var pb = document.getElementById('protect');

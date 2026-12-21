@@ -5,6 +5,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
+import android.util.Rational
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebResourceRequest
@@ -39,6 +48,27 @@ class PlayerActivity : Activity() {
     }
 
     private lateinit var web: WebView
+    private var customView: View? = null
+    private var customCb: WebChromeClient.CustomViewCallback? = null
+    @Volatile private var playing = false
+
+    private fun canPip() = Build.VERSION.SDK_INT >= 26 && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    private fun enterPip() {
+        if (!canPip()) return
+        try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (_: Exception) { /* not allowed right now */ }
+    }
+    private fun js(code: String) { web.evaluateJavascript(code, null) }
+    private fun hideSystemUi() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+    private fun leaveFullscreen() {
+        val v = customView ?: return
+        (window.decorView as FrameLayout).removeView(v)
+        customView = null; customCb?.onCustomViewHidden(); customCb = null
+        web.visibility = View.VISIBLE
+        @Suppress("DEPRECATION") run { window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(b: Bundle?) {
@@ -62,12 +92,39 @@ class PlayerActivity : Activity() {
         }
         // Only our own bundled pages can reach this (navigation is locked to the origin above).
         web.addJavascriptInterface(object { @JavascriptInterface fun openProtection() { runOnUiThread { startActivity(Intent(this@PlayerActivity, MainActivity::class.java)) } } }, "FsApp")
+        // The video's own full-screen button needs this: the WebView hands the video view to the activity.
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View, cb: CustomViewCallback) {
+                if (customView != null) { cb.onCustomViewHidden(); return }
+                customView = view; customCb = cb
+                (window.decorView as FrameLayout).addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                web.visibility = View.GONE
+                hideSystemUi()
+            }
+            override fun onHideCustomView() { leaveFullscreen() }
+        }
+        web.addJavascriptInterface(object {
+            @JavascriptInterface fun canPip(): Boolean = this@PlayerActivity.canPip()
+            @JavascriptInterface fun enterPip() { runOnUiThread { this@PlayerActivity.enterPip() } }
+            @JavascriptInterface fun setPlaying(p: Boolean) { playing = p }
+        }, "FsVideo")
         setContentView(web)
         if (b == null) web.loadUrl("$ORIGIN/player/index.html")
         else web.restoreState(b)
     }
 
+    // Leaving the app while a video plays: keep it visible in a small window (Picture-in-Picture).
+    override fun onUserLeaveHint() { if (playing && customView == null) enterPip() }
+    override fun onPictureInPictureModeChanged(inPip: Boolean, cfg: Configuration) {
+        super.onPictureInPictureModeChanged(inPip, cfg)
+        js("window.__fsPip && window.__fsPip($inPip)")
+    }
+    // YouTube's developer policies forbid background playback: when the app is neither on screen nor in a PiP window, pause.
+    override fun onStop() {
+        super.onStop()
+        if (!(Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode)) js("window.__fsBackground && window.__fsBackground()")
+    }
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); web.saveState(o) }
-    @Deprecated("prototype") override fun onBackPressed() { if (web.canGoBack()) web.goBack() else super.onBackPressed() }
+    @Deprecated("prototype") override fun onBackPressed() { if (customView != null) leaveFullscreen() else if (web.canGoBack()) web.goBack() else super.onBackPressed() }
     override fun onDestroy() { web.destroy(); super.onDestroy() }
 }
