@@ -27,16 +27,16 @@ const UPLOADS = { UCgood: ['GOODVIDEO01'] };
   page.on('pageerror', (e) => errors.push(e.message));
   await page.addInitScript(([m, u]) => { window.FS_MOCK_META = m; window.FS_MOCK_UPLOADS = u; }, [MOCK, UPLOADS]);
   const base = 'http://127.0.0.1:8765/index.html?mock=1';
-  const check = async (url) => { await page.fill('#urlbox', url); await page.click('#gobtn'); };
+  const check = async (url) => { await page.fill('#hq', url); await page.click('#hgo'); };
   const text = () => page.locator('#app').innerText();
   try {
     await page.goto(base);
-    await page.waitForSelector('#urlbox');
+    await page.waitForSelector('#hq');
 
     // 1. seeded blocked video
     await check('https://www.youtube.com/watch?v=ybLEIWIoNn0&list=RDybLEIWIoNn0&start_radio=1');
     await page.waitForSelector('.notice.block');
-    assert.match(await text(), /Zablokováno/);
+    assert.match(await text(), /nelze přehrát/);
 
     // 2. channel name from owner's list blocks, even though uploader labelled it "for kids"
     await check('https://www.youtube.com/watch?v=NAMEBLOCK01');
@@ -45,7 +45,7 @@ const UPLOADS = { UCgood: ['GOODVIDEO01'] };
     // 3. unknown channel with "made for kids" label -> asks parent, never plays
     await check('https://www.youtube.com/watch?v=KIDSLABEL01');
     await page.waitForSelector('text=musí schválit rodič');
-    assert.ok(!page.url().includes('/watch/'), 'must not autoplay');
+    assert.strictEqual(await page.locator('#player, [data-mock-player]').count(), 0, 'must not autoplay');
     await page.click('text=Požádat o schválení');
     await page.waitForSelector('text=Žádost odeslána');
 
@@ -75,21 +75,21 @@ const UPLOADS = { UCgood: ['GOODVIDEO01'] };
 
     // 5. home feed now shows approved channel's upload (Play), and URL check plays it
     await page.click('nav a[data-nav=home]');
-    await page.waitForSelector('#feed .card');
-    assert.match(await page.locator('#feed').innerText(), /Pohádka o kuřátku/);
+    await page.waitForSelector('.grid .card');
+    assert.match(await page.locator('main').innerText(), /Pohádka o kuřátku/);
     await check('https://www.youtube.com/watch?v=GOODVIDEO01');
     await page.waitForSelector('[data-mock-player=GOODVIDEO01]', { state: 'attached' });
     assert.match(await text(), /štítek „pro děti“ od autora – není záruka/);
 
     // 6. Shorts from approved channel: blocked by default policy
     await page.click('nav a[data-nav=home]');
-    await page.waitForSelector('#urlbox');
+    await page.waitForSelector('#hq');
     await check('https://www.youtube.com/shorts/GOODSHORT01');
     await page.waitForFunction(() => /Shorts\) jsou vypnutá/.test(document.getElementById('app').innerText));
 
     // 7. other unapproved video still asks; history recorded blocks
     await page.click('nav a[data-nav=parent]');
-    await page.click('text=Historie');
+    await page.click('.tabs >> text=Historie');
     assert.match(await text(), /zablokováno/);
 
     assert.deepStrictEqual(errors, [], 'page errors: ' + errors.join('; '));

@@ -23,6 +23,7 @@ const yt = http.createServer((req, res) => {
   upstream.hits++;
   if (u.searchParams.get('key') !== 'e2e-key') { upstream.badKey++; res.writeHead(403); return res.end('{}'); }
   res.setHeader('content-type', 'application/json');
+  if (u.pathname === '/videos' && u.searchParams.get('chart')) return res.end(JSON.stringify({ items: [{ id: 'GOODVIDEO01' }] }));
   if (u.pathname === '/videos') {
     const items = u.searchParams.get('id').split(',').map((i) => MOCK[i]).filter(Boolean);
     return res.end(JSON.stringify({ items }));
@@ -89,11 +90,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const child = await cctx.newPage();
     child.on('pageerror', (e) => errors.push(e.message));
     watch(child);
-    const check = async (id) => { await child.fill('#urlbox', `https://www.youtube.com/watch?v=${id}`); await child.click('#gobtn'); };
+    const check = async (id) => { await child.fill('#hq', `https://www.youtube.com/watch?v=${id}`); await child.click('#hgo'); };
     await child.goto(`${PLAYER}/index.html?mock=1`);
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('#hq');
     await check('ybLEIWIoNn0'); // seed loaded via hub -> blocked
-    await child.waitForSelector('.notice.block >> text=Zablokováno');
+    await child.waitForSelector('.notice.block >> text=nelze přehrát');
     await check('GOODVIDEO01'); // unknown -> ask hub
     await child.waitForSelector('text=musí schválit rodič');
     await child.click('text=Požádat o schválení');
@@ -113,19 +114,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await parent.waitForSelector('text=Žádné čekající žádosti');
 
     // ---- child picks it up after policy refresh (feed + play)
+    await child.goto(`${PLAYER}/index.html?mock=1#/`);
     await child.reload();
-    await child.waitForSelector('#feed .card');
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('.grid .card');
+    await child.waitForSelector('#hq');
     await check('GOODVIDEO01');
     await child.waitForSelector('[data-mock-player=GOODVIDEO01]', { state: 'attached' });
 
     // ---- "block similar": the child asks about OTHERVIDEO1; the parent blocks it AND its tag in the player UI
     await child.goto(`${PLAYER}/index.html?mock=1#/`);
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('#hq');
     await check('SIMILARVID1'); // approved channel, nothing blocked yet -> plays
     await child.waitForSelector('[data-mock-player=SIMILARVID1]', { state: 'attached' });
     await child.goto(`${PLAYER}/index.html?mock=1#/`);
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('#hq');
     await check('OTHERVIDEO1');
     await child.waitForSelector('text=musí schválit rodič');
     await child.click('text=Požádat o schválení');
@@ -139,7 +141,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await parent.waitForSelector('text=Žádné čekající žádosti');
     await child.goto(`${PLAYER}/index.html?mock=1#/`);
     await child.reload();
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('#hq');
     await check('SIMILARVID1'); // same tag, even on an approved channel -> blocked by the shared WASM policy
     await child.waitForSelector('.notice.block >> text=Rodič zakázal videa s tímto štítkem');
     await check('GOODVIDEO01'); // unrelated video of the approved channel still plays
@@ -147,11 +149,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     // ---- search: results are only candidates; the blocked video and its relative are hidden, the rest is offered
     await child.goto(`${PLAYER}/index.html#/`);
-    await child.waitForSelector('#searchbox');
-    await child.fill('#searchbox', 'pohádky');
-    await child.click('#searchbtn');
+    await child.waitForSelector('#hq');
+    await child.fill('#hq', 'pohádky');
+    await child.click('#hgo');
     await child.waitForSelector('#results .card');
-    const found = await child.locator('#results .card strong').allTextContents();
+    const found = await child.locator('#results .card a.vt').allTextContents();
     assert.deepStrictEqual(found, ['Pohádka o kuřátku'], 'only the allowed result is shown, blocked ones are hidden');
     await child.waitForSelector('text=skrytých pravidly rodiče');
 
@@ -165,11 +167,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await child.goto(`${PLAYER}/index.html?mock=1#/`);
     await child.reload();
     await child.waitForSelector('text=Hub není dostupný, platí uložená pravidla');
-    await child.waitForSelector('#urlbox');
+    await child.waitForSelector('#hq');
     await check('ybLEIWIoNn0');
-    await child.waitForSelector('.notice.block >> text=Zablokováno');
+    await child.waitForSelector('.notice.block >> text=nelze přehrát');
     await check('OTHERVIDEO1'); // blocked by parent: still blocked offline (cached rules)
-    await child.waitForSelector('.notice.block >> text=Zablokováno');
+    await child.waitForSelector('.notice.block >> text=nelze přehrát');
     await check('SIMILARVID1'); // cached metadata + cached similarity rules: blocked offline too
     await child.waitForSelector('.notice.block >> text=Rodič zakázal videa s tímto štítkem');
     await check('UNKNOWNVID1'); // never seen: no metadata -> never auto-plays
@@ -182,8 +184,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const un = await uctx.newPage();
     await un.goto(`${PLAYER}/index.html?mock=1`);
     await un.waitForSelector('text=není spárováno');
-    await un.fill('#urlbox', 'https://www.youtube.com/watch?v=GOODVIDEO01');
-    await un.click('#gobtn');
+    await un.fill('#hq', 'https://www.youtube.com/watch?v=GOODVIDEO01');
+    await un.click('#hgo');
     await un.waitForSelector('text=musí schválit rodič');
 
     // the API key stays on the hub: devices never contact YouTube or see the key; the hub did use it

@@ -11,6 +11,9 @@ async fn mock_upstream(hits: Arc<AtomicUsize>) -> String {
         if q.get("key").map(String::as_str) != Some("secret-key") {
             return Err(StatusCode::FORBIDDEN);
         }
+        if q.get("chart").map(String::as_str) == Some("mostPopular") {
+            return Ok(Json(json!({"items":[{"id":"POPULARVID1"},{"id":"POPULARVID2"}]})));
+        }
         let items: Vec<Value> = q["id"].split(',').filter(|i| *i != "NOTFOUND000").map(|id| json!({
             "id": id, "snippet": {"title": format!("t-{id}"), "description": "", "channelId": "UCgood", "channelTitle": "Dobré", "thumbnails": {"medium": {"url": "http://t/x.jpg"}}},
             "contentDetails": {"duration": if id == "SHORTVIDEO1" { "PT30S" } else { "PT8M" }}, "status": {"madeForKids": true}})).collect();
@@ -18,6 +21,9 @@ async fn mock_upstream(hits: Arc<AtomicUsize>) -> String {
     }
     async fn channels(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
         if q.get("key").map(String::as_str) != Some("secret-key") { return Err(StatusCode::FORBIDDEN); }
+        if q.get("part").map(String::as_str) == Some("snippet") {
+            return Ok(Json(json!({"items":[{"snippet":{"title":"Dobré pohádky","description":"d","thumbnails":{"default":{"url":"http://t/c.jpg"}}}}]})));
+        }
         Ok(Json(json!({"items":[{"contentDetails":{"relatedPlaylists":{"uploads":"UUgood"}}}]})))
     }
     async fn playlist(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
@@ -172,4 +178,23 @@ async fn search_budget_is_separate_from_lookups() {
     assert_eq!(hits.load(Ordering::SeqCst), before, "no upstream call once over budget");
     // video lookups are unaffected by the exhausted search budget
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn popular_and_channel_pages() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = mock_upstream(hits.clone()).await;
+    let (app, tok) = hub(Some("secret-key"), base).await;
+    let (st, j) = req(&app, "/v1/youtube/popular", &tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["ids"], json!(["POPULARVID1", "POPULARVID2"]));
+    let (st, j) = req(&app, "/v1/youtube/channel?id=UCabcdefghijklmnopqrstuv", &tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["channel"]["title"], "Dobré pohádky");
+    assert_eq!(j["ids"], json!(["GOODVIDEO01", "GOODVIDEO02"]));
+    let before = hits.load(Ordering::SeqCst);
+    let _ = req(&app, "/v1/youtube/channel?id=UCabcdefghijklmnopqrstuv", &tok).await;
+    let _ = req(&app, "/v1/youtube/popular", &tok).await;
+    assert_eq!(hits.load(Ordering::SeqCst), before, "cached");
+    assert_eq!(req(&app, "/v1/youtube/channel?id=bad", &tok).await.0, StatusCode::BAD_REQUEST);
 }

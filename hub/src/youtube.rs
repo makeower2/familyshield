@@ -83,13 +83,13 @@ pub fn fetch_videos(cfg: &YtCfg, ids: &[String]) -> Result<Vec<Value>, String> {
     Ok(j["items"].as_array().map(|a| a.iter().filter_map(normalize_item).collect()).unwrap_or_default())
 }
 
-/// Blocking. Latest uploads (up to 12) of a channel.
+/// Blocking. Latest uploads (up to 24) of a channel.
 pub fn fetch_uploads(cfg: &YtCfg, channel: &str) -> Result<Vec<String>, String> {
     let j = get(cfg, "channels", &[("part", "contentDetails"), ("id", channel)])?;
     let Some(pl) = j["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str() else {
         return Ok(vec![]);
     };
-    let j = get(cfg, "playlistItems", &[("part", "contentDetails"), ("playlistId", pl), ("maxResults", "12")])?;
+    let j = get(cfg, "playlistItems", &[("part", "contentDetails"), ("playlistId", pl), ("maxResults", "24")])?;
     Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["contentDetails"]["videoId"].as_str().map(String::from)).collect()).unwrap_or_default())
 }
 
@@ -101,6 +101,21 @@ pub fn fetch_search(cfg: &YtCfg, q: &str) -> Result<Vec<String>, String> {
         &[("part", "id"), ("type", "video"), ("q", q), ("maxResults", "20"), ("safeSearch", "strict"), ("videoEmbeddable", "true"), ("regionCode", "CZ"), ("relevanceLanguage", "cs")],
     )?;
     Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["id"]["videoId"].as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
+/// Blocking. Most popular videos in the Czech region (1 quota unit).
+pub fn fetch_popular(cfg: &YtCfg) -> Result<Vec<String>, String> {
+    let j = get(cfg, "videos", &[("part", "id"), ("chart", "mostPopular"), ("regionCode", "CZ"), ("maxResults", "30")])?;
+    Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["id"].as_str().map(String::from)).collect()).unwrap_or_default())
+}
+
+/// Blocking. Channel title, thumbnail and description (1 quota unit).
+pub fn fetch_channel(cfg: &YtCfg, id: &str) -> Result<Option<Value>, String> {
+    let j = get(cfg, "channels", &[("part", "snippet"), ("id", id)])?;
+    let Some(it) = j["items"].as_array().and_then(|a| a.first()) else { return Ok(None) };
+    let sn = &it["snippet"];
+    let desc: String = sn["description"].as_str().unwrap_or("").chars().take(300).collect();
+    Ok(Some(json!({"id": id, "title": sn["title"], "thumb": sn["thumbnails"]["default"]["url"], "description": desc})))
 }
 
 #[cfg(test)]

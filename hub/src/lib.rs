@@ -150,6 +150,8 @@ CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY, media_id TEXT NOT N
   channel_id TEXT, channel_title TEXT, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, decided_at INTEGER);
 CREATE TABLE IF NOT EXISTS yt_video(id TEXT PRIMARY KEY, json TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS yt_uploads(channel TEXT PRIMARY KEY, ids TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS yt_channel(id TEXT PRIMARY KEY, json TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS yt_popular(k TEXT PRIMARY KEY, ids TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS yt_search(q TEXT PRIMARY KEY, ids TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, media_id TEXT, title TEXT, decision TEXT, reason TEXT);
 ";
@@ -206,6 +208,8 @@ pub fn router(app: S) -> Router {
         .route("/v1/youtube/videos", get(yt_videos))
         .route("/v1/youtube/uploads", get(yt_uploads))
         .route("/v1/youtube/search", get(yt_search))
+        .route("/v1/youtube/popular", get(yt_popular))
+        .route("/v1/youtube/channel", get(yt_channel))
         .route("/v1/decide", post(decide))
         .route("/v1/approvals", get(list_approvals).post(ask_approval))
         .route("/v1/approvals/:id/decision", post(decide_approval))
@@ -901,4 +905,65 @@ async fn yt_search(State(a): State<S>, Extension(who): Extension<Caller>, Query(
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     a.db.lock().unwrap().execute("INSERT OR REPLACE INTO yt_search VALUES(?1,?2,?3)", params![key, json!(ids).to_string(), now()]).map_err(e500)?;
     Ok(Json(json!({"ids": ids, "cached": false})))
+}
+
+const CATALOG_TTL: i64 = 3600;
+/// Most popular videos: candidates for the home page. Like search results they only enter the player
+/// after the policy has decided about every single video.
+async fn yt_popular(State(a): State<S>, Extension(who): Extension<Caller>) -> R {
+    let cached: Option<(String, i64)> = a
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT ids,at FROM yt_popular WHERE k='CZ'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(e500)?;
+    if let Some((ids, at)) = cached {
+        if now() - at < CATALOG_TTL {
+            return Ok(Json(json!({"ids": serde_json::from_str::<Value>(&ids).unwrap_or(json!([]))})));
+        }
+    }
+    if a.yt.key.is_none() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
+    }
+    a.yt_budget(&who, 1)?;
+    let cfg = a.yt.clone();
+    let ids = tokio::task::spawn_blocking(move || youtube::fetch_popular(&cfg)).await.map_err(e500)?.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    a.db.lock().unwrap().execute("INSERT OR REPLACE INTO yt_popular VALUES('CZ',?1,?2)", params![json!(ids).to_string(), now()]).map_err(e500)?;
+    Ok(Json(json!({"ids": ids})))
+}
+
+/// Channel page data: name, picture, description and the latest uploads (ids; the player runs the policy on each).
+async fn yt_channel(State(a): State<S>, Extension(who): Extension<Caller>, Query(q): Query<ChanQ2>) -> R {
+    let ch = q.id;
+    if !(ch.len() == 24 && ch.starts_with("UC") && ch.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) {
+        return Err(bad("id must be a YouTube channel id (UC…)"));
+    }
+    let cached: Option<(String, i64)> = a
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT json,at FROM yt_channel WHERE id=?1", [&ch], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(e500)?;
+    let info = match cached {
+        Some((j, at)) if now() - at < VIDEO_TTL => serde_json::from_str::<Value>(&j).unwrap_or(Value::Null),
+        _ => {
+            if a.yt.key.is_none() {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
+            }
+            a.yt_budget(&who, 1)?;
+            let (cfg, c2) = (a.yt.clone(), ch.clone());
+            let info = tokio::task::spawn_blocking(move || youtube::fetch_channel(&cfg, &c2)).await.map_err(e500)?.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            let Some(info) = info else { return Err((StatusCode::NOT_FOUND, "channel not found".into())) };
+            a.db.lock().unwrap().execute("INSERT OR REPLACE INTO yt_channel VALUES(?1,?2,?3)", params![ch, info.to_string(), now()]).map_err(e500)?;
+            info
+        }
+    };
+    let Json(up) = yt_uploads(State(a), Extension(who), Query(ChanQ { channel: ch })).await?;
+    Ok(Json(json!({"channel": info, "ids": up["ids"]})))
+}
+#[derive(Deserialize)]
+struct ChanQ2 {
+    id: String,
 }
