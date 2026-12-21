@@ -13,3 +13,4 @@ build() { # rust-target abi clang-prefix
 }
 build aarch64-linux-android arm64-v8a aarch64-linux-android
 build x86_64-linux-android x86_64 x86_64-linux-android
+build armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi
