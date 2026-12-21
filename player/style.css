@@ -56,3 +56,6 @@ body.pip .top,body.pip .side,body.pip .main>*:not(#player),body.pip h1{display:n
 body.pip main{padding:0;max-width:none}body.pip .watch{display:block}body.pip #player{max-width:none;border-radius:0;width:100vw;height:100vh;aspect-ratio:auto}
 
 .vcard{cursor:pointer}.vcard a,.vcard button{touch-action:manipulation}
+
+.ptr{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:50;background:var(--violet);color:#fff;padding:8px 16px;border-radius:999px;font-size:.9em;display:none;box-shadow:0 2px 10px #0008}.ptr.show{display:block}
+html,body{overscroll-behavior-y:contain}

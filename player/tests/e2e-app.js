@@ -62,6 +62,12 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await pg.goto(PLAYER + '/index.html#/parent'); await pg.reload();
     await pg.waitForSelector('#ptoken'); assert.ok(await pg.locator('#navparent').isHidden(), 'parent area asks for the token, nav stays hidden');
     await pg.goto(PLAYER + '/index.html#/');
+    // pull down to refresh: a rule the parent just added on the hub shows up without restarting the app
+    await api('POST', '/v1/rules', { kind: 'video', value: 'Kresleni001', action: 'block' });
+    await pg.evaluate(() => { const mk = (t, y) => { const tc = new Touch({ identifier: 1, target: document.body, clientX: 100, clientY: y }); document.dispatchEvent(new TouchEvent(t, { touches: t === 'touchend' ? [] : [tc], changedTouches: [tc], bubbles: true })); }; mk('touchstart', 100); mk('touchmove', 140); mk('touchmove', 260); mk('touchend', 260); });
+    await pg.waitForFunction(() => !document.body.innerText.includes('Jak nakreslit kočku') && document.querySelectorAll('.vcard').length > 0);
+    const rid = (await api('GET', '/v1/rules')).find((r) => r.value === 'Kresleni001').id; await api('DELETE', '/v1/rules/' + rid);
+    await pg.waitForFunction(() => !document.getElementById('ptr').classList.contains('show')); await pg.click('button:has-text("Aktualizovat")'); await pg.waitForFunction(() => document.body.innerText.includes('Jak nakreslit kočku'));
     await shot('1-domu');
     // 3: search; blocked relatives hidden, unknown offers an approval request
     await api('POST', '/v1/rules/similar', { video_id: 'Skibidi0001', similar: { tags: ['skibidi toilet'] } });

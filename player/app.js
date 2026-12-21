@@ -385,6 +385,7 @@
     var pol = currentPolicy(), chans = Object.keys(pol.approved_channels || {});
     var secs = [];
     if (hubOn() && hubStatus) secs.push(notice('block', hubStatus));
+    secs.push(h('div', { class: 'row' }, [btn('Aktualizovat ↻', '', function () { doRefresh(); })]));
     secs.push(section('Doporučeno', recommend(null, 12), 'Zatím nemám co doporučit. Rodič může schválit kanály v sekci Rodič.'));
     if (chans.length) {
       secs.push(h('h2', {}, [h('a', { href: '#/channels', class: 'ch' }, ['Tvoje kanály – zobrazit všechny ›'])]));
@@ -582,11 +583,16 @@
       side.appendChild(sform); side.appendChild(sres);
       side.appendChild(h('h2', {}, ['Další videa']));
       var sl = h('div', { id: 'sidelist' }, [notice('', 'Načítám…')]); side.appendChild(sl);
-      recommend(m, 10).then(function (ms) {
-        sl.textContent = ''; nextList = ms.filter(function (x) { return x.id !== id; }); nextReady = true; if (waitEnd) { waitEnd = false; ended(); }
-        if (!ms.length) sl.appendChild(h('p', { class: 'muted' }, ['Žádná další vhodná videa.']));
-        ms.forEach(function (x) { sl.appendChild(card(x)); });
-      }, function () { nextReady = true; sl.textContent = ''; if (waitEnd) { waitEnd = false; ended(); } });
+      function loadSide() {
+        return recommend(m, 10).then(function (ms) {
+          sl.textContent = ''; nextList = ms.filter(function (x) { return x.id !== id; }); nextReady = true; if (waitEnd) { waitEnd = false; ended(); }
+          if (!ms.length) sl.appendChild(h('p', { class: 'muted' }, ['Žádná další vhodná videa.']));
+          ms.forEach(function (x) { sl.appendChild(card(x)); });
+        }, function () { nextReady = true; sl.textContent = ''; if (waitEnd) { waitEnd = false; ended(); } });
+      }
+      window.__fsRefreshSide = function () { sl.textContent = ''; sl.appendChild(notice('', 'Načítám…')); return loadSide(); };   // zatažení dolů přehrávané video nepřeruší
+      side.insertBefore(btn('Aktualizovat ↻', '', function () { window.__fsRefreshSide(); }), sl);
+      loadSide();
       if (window.FsVideo && window.FsVideo.canPip()) info.appendChild(h('p', {}, [btn('Minimalizovat do okna ⧉', '', function () { window.FsVideo.enterPip(); })]));
       if (MOCK) { box.setAttribute('data-mock-player', id); return; }
       loadYT().then(function () {
@@ -888,6 +894,38 @@ function kidsToggle() {
       h('p', {}, [btn('Odhlásit rodiče', '', function () { sessionStorage.removeItem('fs_ptoken'); location.hash = '#/'; }), ' ', localStorage.getItem('fs_ptoken_enc') ? btn('Zapomenout uložený token', 'bad', function () { localStorage.removeItem('fs_ptoken_enc'); viewParentHub('settings'); }) : ''])]));
   }
 
+  // ---------- aktualizace (zatažení dolů, tlačítko) ----------
+  // Znovu načte pravidla rodiče z Hubu a nabídku (jiný náhodný výběr kanálů). Na stránce videa se obnoví jen „Další videa“, video hraje dál.
+  var refreshing = false;
+  function doRefresh() {
+    if (refreshing) return Promise.resolve();
+    refreshing = true; gone = {};
+    var ptr = document.getElementById('ptr'); if (ptr) { ptr.textContent = 'Aktualizuji…'; ptr.className = 'ptr show'; ptr.style.transform = 'translateX(-50%)'; }
+    var done = function () { refreshing = false; if (ptr) { ptr.className = 'ptr'; } };
+    if (/^#\/watch\//.test(location.hash || '')) {
+      return (hubOn() ? refreshPolicy() : Promise.resolve()).then(function () { return window.__fsRefreshSide && window.__fsRefreshSide(); }).then(done, done);
+    }
+    window.__fsFresh = false;
+    var r = route(); Promise.resolve(r).then(function () { setTimeout(done, 600); }, done);
+    return Promise.resolve();
+  }
+  (function pullToRefresh() {
+    var ptr = document.createElement('div'); ptr.id = 'ptr'; ptr.className = 'ptr'; ptr.textContent = '↓ Potáhni pro aktualizaci'; document.body.appendChild(ptr);
+    var y0 = null, dy = 0;
+    function top() { return (window.pageYOffset || document.documentElement.scrollTop || 0) <= 0; }
+    document.addEventListener('touchstart', function (ev) { y0 = ev.touches.length === 1 && top() && !refreshing ? ev.touches[0].clientY : null; dy = 0; }, { passive: true });
+    document.addEventListener('touchmove', function (ev) {
+      if (y0 === null) return;
+      dy = ev.touches[0].clientY - y0;
+      if (dy > 8 && top()) { ptr.className = 'ptr show'; ptr.textContent = dy > 90 ? 'Pusť pro aktualizaci' : '↓ Potáhni pro aktualizaci'; ptr.style.transform = 'translate(-50%,' + Math.min(dy, 110) / 2 + 'px)'; }
+      else if (dy <= 8) ptr.className = 'ptr';
+    }, { passive: true });
+    document.addEventListener('touchend', function () {
+      var go = y0 !== null && dy > 90; y0 = null;
+      if (go) doRefresh(); else if (!refreshing) ptr.className = 'ptr';
+    }, { passive: true });
+  })();
+
   // ---------- router ----------
   function route() {
     var hash = location.hash || '#/';
@@ -915,6 +953,7 @@ function kidsToggle() {
     var p = /youtu/i.test(v) ? parseUrl(v) : { error: 1 };
     location.hash = p.error ? '#/search/' + encodeURIComponent(v) : '#/watch/' + p.id + (p.kind === 'shorts' ? '?s=1' : '');
   });
+  fetch('version.txt').then(function (r) { return r.ok ? r.text() : ''; }).then(function (t) { var v = document.getElementById('ver'); if (v && t && t.length < 60) v.textContent = 'Verze aplikace: ' + t; }, function () { /* webová verze nemá číslo */ });
   window.addEventListener('hashchange', setKidsBadge);
   // diagnostika (vidět v `adb logcat -s FsPlayer` v debug sestavení)
   function desc(e) { return e ? (e.tagName || '?') + (e.className && e.className.baseVal === undefined ? '.' + String(e.className).split(' ')[0] : '') : 'null'; }
