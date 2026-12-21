@@ -22,7 +22,7 @@ class MainActivity : Activity() {
         override fun run() {
             val on = FsVpnService.running
             toggle.text = if (on) "Vypnout ochranu" else "Zapnout ochranu"
-            status.text = (if (on) "Ochrana běží\n" else if (FsVpnService.revoked) "POZOR: ochrana byla vypnuta systémem nebo jinou VPN\n" else "Ochrana je vypnutá\n") +
+            status.text = (if (on) "Ochrana běží\n" else if (FsVpnService.lastError != null) "CHYBA: ${FsVpnService.lastError}\n" else if (FsVpnService.revoked) "POZOR: ochrana byla vypnuta systémem nebo jinou VPN\n" else "Ochrana je vypnutá\n") +
                 "Zablokováno: ${FsVpnService.blocked.get()} · Propuštěno: ${FsVpnService.forwarded.get()}\n\n" +
                 "Naposledy zablokované:\n" + FsVpnService.recentBlocked.take(15).joinToString("\n")
             ui.postDelayed(this, 1000)
@@ -50,7 +50,10 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("prototype")
-    override fun onActivityResult(req: Int, res: Int, data: Intent?) { if (req == 7 && res == RESULT_OK) startVpn() }
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (req == 7 && res == RESULT_OK) startVpn()
+        else if (req == 7) FsVpnService.lastError = "VPN oprávnění nebylo uděleno"
+    }
 
     private fun startVpn() { startForegroundService(Intent(this, FsVpnService::class.java)) }
 }

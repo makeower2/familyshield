@@ -4,3 +4,5 @@
 0.0.0.0 googlesyndication.com
 0.0.0.0 adservice.google.com
 0.0.0.0 ads.yahoo.com
+# Self-test: this name never resolves on a real network. Only the FamilyShield VPN answers it (with 0.0.0.0).
+0.0.0.0 selftest.familyshield.invalid

@@ -35,6 +35,8 @@ class FsVpnService : VpnService() {
         const val FALLBACK_UPSTREAM = "1.1.1.1" // used only if the network exposes no IPv4 DNS server
         @Volatile var running = false
         @Volatile var revoked = false
+        /** Human-readable reason why the last start failed (shown in the UI). */
+        @Volatile var lastError: String? = null
         val blocked = AtomicLong()
         val forwarded = AtomicLong()
         val recentBlocked = ConcurrentLinkedDeque<String>()
@@ -50,6 +52,16 @@ class FsVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopAll(); stopSelf(); return START_NOT_STICKY }
         if (running) return START_STICKY
+        lastError = null
+        return try { start() } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e("FsVpn", "start failed", t)
+            stopAll(); stopSelf(); START_NOT_STICKY
+        }
+    }
+
+    private fun start(): Int {
+        Log.i("FsVpn", "starting")
         startForeground(1, notification("Ochrana běží"))
         revoked = false
         val vpnDns = InetAddress.getByName(VPN_DNS).address.fold(0) { a, b -> (a shl 8) or (b.toInt() and 0xFF) }
@@ -59,9 +71,14 @@ class FsVpnService : VpnService() {
         val fd = Builder().setSession("FamilyShield").setMtu(1500)
             .addAddress("10.111.0.2", 32).addDnsServer(VPN_DNS).addRoute(VPN_DNS, 32)
             .setBlocking(true).establish()
-        if (fd == null) { stopAll(); stopSelf(); return START_NOT_STICKY }
+        if (fd == null) {
+            lastError = "Systém nepřidělil VPN (oprávnění zrušeno nebo jiná VPN má přednost)"
+            Log.e("FsVpn", lastError!!)
+            stopAll(); stopSelf(); return START_NOT_STICKY
+        }
         tun = fd
         running = true
+        Log.i("FsVpn", "running, upstream=$upstream")
         reader = Thread({ loop(fd, vpnDns) }, "fs-tun").also { it.start() }
         return START_STICKY
     }

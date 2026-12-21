@@ -54,4 +54,15 @@ class JniBridgeTest {
             assertEquals(Decoded.DROP, Decoded.parse(Native.nativeHandle(0, ok, ok.size, DNS_INT)).tag)
         } finally { Native.nativeFree(h) }
     }
+
+    @Test fun bundledListBlocksSelfTestDomain() {
+        val list = java.io.File("src/main/assets/blocklist.txt").readText()
+        val h = Native.nativeCreate(list, "", "", false)
+        try {
+            val q = query("selftest.familyshield.invalid")
+            assertEquals(Decoded.BLOCKED, Decoded.parse(Native.nativeHandle(h, q, q.size, DNS_INT)).tag)
+            val ok = query("example.org")
+            assertEquals(Decoded.FORWARD, Decoded.parse(Native.nativeHandle(h, ok, ok.size, DNS_INT)).tag)
+        } finally { Native.nativeFree(h) }
+    }
 }
