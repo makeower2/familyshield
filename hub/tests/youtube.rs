@@ -27,7 +27,7 @@ async fn mock_upstream(hits: Arc<AtomicUsize>) -> String {
         Ok(Json(json!({"items":[{"contentDetails":{"relatedPlaylists":{"uploads":"UUgood"}}}]})))
     }
     async fn playlist(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
-        if q.get("key").map(String::as_str) != Some("secret-key") || q.get("playlistId").map(String::as_str) != Some("UUgood") { return Err(StatusCode::FORBIDDEN); }
+        if q.get("key").map(String::as_str) != Some("secret-key") || q.get("playlistId").map(String::as_str) != Some("UUabcdefghijklmnopqrstuv") { return Err(StatusCode::FORBIDDEN); }
         Ok(Json(json!({"items":[{"contentDetails":{"videoId":"GOODVIDEO01"}},{"contentDetails":{"videoId":"GOODVIDEO02"}}]})))
     }
     async fn search(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, StatusCode> {
@@ -145,7 +145,7 @@ async fn youtube_upstream_budget_per_token_and_global_cache_hits_free() {
     let (app, tok) = limited(l, base);
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO01", &tok).await.0, StatusCode::OK);
     assert_eq!(req(&app, "/v1/youtube/videos?ids=GOODVIDEO02", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
-    // uploads cost 2 units: exceeds a global budget of 1
+    // uploads now cost 1 unit; the global budget of 1 was used by the video lookup
     assert_eq!(req(&app, "/v1/youtube/uploads?channel=UCabcdefghijklmnopqrstuv", &tok).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 

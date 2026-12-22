@@ -859,7 +859,7 @@ async fn yt_uploads(State(a): State<S>, Extension(who): Extension<Caller>, Query
     if a.yt.key.is_none() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
     }
-    a.yt_budget(&who, 2)?;
+    a.yt_budget(&who, 1)?;
     let (cfg, ch2) = (a.yt.clone(), ch.clone());
     let ids = tokio::task::spawn_blocking(move || youtube::fetch_uploads(&cfg, &ch2))
         .await

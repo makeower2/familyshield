@@ -32,7 +32,7 @@ const yt = http.createServer((req, res) => {
   if (u.pathname === '/channels' && u.searchParams.get('part') === 'snippet') return res.end(JSON.stringify({ items: [{ snippet: { title: 'Dobré pohádky', description: '', thumbnails: {} } }] }));
   if (u.pathname === '/channels') return res.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU-' + u.searchParams.get('id') } } }] }));
   if (u.pathname === '/playlistItems') {
-    const ch = u.searchParams.get('playlistId').slice(3);
+    const ch = 'UC' + u.searchParams.get('playlistId').slice(2);
     return res.end(JSON.stringify({ items: (UPLOADS[ch] || []).map((v) => ({ contentDetails: { videoId: v } })) }));
   }
   res.writeHead(404); res.end('{}');

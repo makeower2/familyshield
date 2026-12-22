@@ -85,11 +85,17 @@ pub fn fetch_videos(cfg: &YtCfg, ids: &[String]) -> Result<Vec<Value>, String> {
 
 /// Blocking. Latest uploads (up to 24) of a channel.
 pub fn fetch_uploads(cfg: &YtCfg, channel: &str) -> Result<Vec<String>, String> {
-    let j = get(cfg, "channels", &[("part", "contentDetails"), ("id", channel)])?;
-    let Some(pl) = j["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str() else {
-        return Ok(vec![]);
+    let items = |pl: &str| get(cfg, "playlistItems", &[("part", "contentDetails"), ("playlistId", pl), ("maxResults", "24")]);
+    // A channel's uploads playlist id is the channel id with the "UC" prefix replaced by "UU": one call instead of two.
+    let derived = format!("UU{}", &channel[2..]);
+    let j = match items(&derived) {
+        Ok(j) => j,
+        Err(_) => {
+            let j = get(cfg, "channels", &[("part", "contentDetails"), ("id", channel)])?;
+            let Some(pl) = j["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str() else { return Ok(vec![]) };
+            items(pl)?
+        }
     };
-    let j = get(cfg, "playlistItems", &[("part", "contentDetails"), ("playlistId", pl), ("maxResults", "24")])?;
     Ok(j["items"].as_array().map(|a| a.iter().filter_map(|i| i["contentDetails"]["videoId"].as_str().map(String::from)).collect()).unwrap_or_default())
 }
 

@@ -21,7 +21,7 @@ const yt = http.createServer((q, r) => {
   if (u.pathname === '/videos') return r.end(JSON.stringify({ items: p.get('id').split(',').map((i) => M[i]).filter(Boolean) }));
   if (u.pathname === '/channels' && p.get('part') === 'snippet') { const t = p.get('id') === A ? 'Dobré pohádky' : 'Cizí kanál'; return r.end(JSON.stringify({ items: [{ snippet: { title: t, description: 'Popis ' + t, thumbnails: { default: { url: 'http://127.0.0.1:8792/t.jpg' } } } }] })); }
   if (u.pathname === '/channels') return r.end(JSON.stringify({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU-' + p.get('id') } } }] }));
-  if (u.pathname === '/playlistItems') return r.end(JSON.stringify({ items: (UP[p.get('playlistId').slice(3)] || []).map((v) => ({ contentDetails: { videoId: v } })) }));
+  if (u.pathname === '/playlistItems') return r.end(JSON.stringify({ items: (UP['UC' + p.get('playlistId').slice(2)] || []).map((v) => ({ contentDetails: { videoId: v } })) }));
   r.writeHead(404); r.end('{}');
 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

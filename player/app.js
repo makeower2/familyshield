@@ -72,8 +72,11 @@
     return pinKey(pin, unb64(e.s)).then(function (k) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(e.i) }, k, unb64(e.c)); })
       .then(function (b) { return new TextDecoder().decode(b); });
   }
+  var hubDownUntil = 0;
   function hubFetch(method, path, body, token) {
     var c = hubCfg();
+    // Hub nedostupný (počítač spí, jsme venku): 20 s nečekat na každý dotaz zvlášť, jen /v1/policy zkouší spojení.
+    if (Date.now() < hubDownUntil) { var de = new Error('Hub není dostupný'); de.status = 0; return Promise.reject(de); }
     var ctl = new AbortController();
     var timer = setTimeout(function () { ctl.abort(); }, 6000);
     return fetch(c.url.replace(/\/$/, '') + path, {
@@ -87,7 +90,7 @@
         if (!r.ok) { var err = new Error('Hub: HTTP ' + r.status + (t && !j ? ' ' + t : '')); err.status = r.status; throw err; }
         return j;
       });
-    }, function (e) { clearTimeout(timer); throw e; });
+    }, function (e) { clearTimeout(timer); hubDownUntil = Date.now() + 20000; throw e; });
   }
   function dev(method, path, body) { var c = hubCfg(); return hubFetch(method, path, body, (c && c.deviceToken) || ''); }
   function par(method, path, body) { if (ptoken()) setPtoken(ptoken()); return hubFetch(method, path, body, ptoken()); }
@@ -97,7 +100,7 @@
     var c = hubCfg();
     if (!c.deviceToken) { hubStatus = 'Zařízení není spárováno s Hubem (Rodič → Nastavení).'; return Promise.resolve(); }
     return dev('GET', '/v1/policy').then(function (p) {
-      hubPolicy = p; hubStatus = '';
+      hubPolicy = p; hubStatus = ''; hubDownUntil = 0;
       localStorage.setItem('fs_policy_cache', JSON.stringify({ at: Date.now(), policy: p }));
     }).catch(function (e) {
       var at = 0; try { at = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null').at; } catch (x) { /* žádná kopie */ }
@@ -367,12 +370,14 @@
     });
     return c;
   }
-  function section(title, ids_or_promise, emptyText, opt) {
-    var grid = h('div', { class: 'grid' }), out = h('div');
+  function section(title, ids_or_promise, emptyText, opt, firstPaint) {
+    var grid = h('div', { class: 'grid' }), out = h('div'), settled = false;
     var sec = h('section', {}, [h('h2', {}, [title]), out, grid]);
     out.appendChild(notice('', 'Načítám…'));
+    // Uložená nabídka z minule se ukáže hned, čerstvá ji vzápětí nahradí.
+    if (firstPaint) firstPaint.then(function (metas) { if (settled || !metas || !metas.length) return; out.textContent = ''; metas.forEach(function (m) { grid.appendChild(card(m, opt)); }); }, noop);
     ids_or_promise.then(function (metas) {
-      out.textContent = '';
+      settled = true; out.textContent = ''; grid.textContent = '';
       metas.forEach(function (m) { grid.appendChild(card(m, opt)); });
       if (!metas.length) out.appendChild(h('p', { class: 'muted' }, [emptyText]));
     }, function (e) { out.textContent = ''; out.appendChild(notice('block', 'Nepodařilo se načíst: ' + e.message)); });
@@ -386,7 +391,11 @@
     var secs = [];
     if (hubOn() && hubStatus) secs.push(notice('block', hubStatus));
     secs.push(h('div', { class: 'row' }, [btn('Aktualizovat ↻', '', function () { doRefresh(); })]));
-    secs.push(section('Doporučeno', recommend(null, 12), 'Zatím nemám co doporučit. Rodič může schválit kanály v sekci Rodič.'));
+    var homeIds = (state.home && Date.now() - state.home.at < 24 * 3600e3) ? state.home.ids : [];
+    var homeFresh = recommend(null, 12).then(function (ms) {
+      if (!ms.length && homeIds.length) return allowedMetas(homeIds);   // Hub nedostupný: zůstane nabídka z minule
+      state.home = { at: Date.now(), ids: ms.map(function (m) { return m.id; }) }; save(); return ms; });
+    secs.push(section('Doporučeno', homeFresh, 'Zatím nemám co doporučit. Rodič může schválit kanály v sekci Rodič.', null, homeIds.length ? allowedMetas(homeIds) : null));
     if (chans.length) {
       secs.push(h('h2', {}, [h('a', { href: '#/channels', class: 'ch' }, ['Tvoje kanály – zobrazit všechny ›'])]));
       var row = h('div', { class: 'chips' });
@@ -905,8 +914,7 @@ function kidsToggle() {
     if (/^#\/watch\//.test(location.hash || '')) {
       return (hubOn() ? refreshPolicy() : Promise.resolve()).then(function () { return window.__fsRefreshSide && window.__fsRefreshSide(); }).then(done, done);
     }
-    window.__fsFresh = false;
-    var r = route(); Promise.resolve(r).then(function () { setTimeout(done, 600); }, done);
+    var r = hubOn() ? ensurePolicy(true).then(renderRoute) : renderRoute(); Promise.resolve(r).then(function () { setTimeout(done, 600); }, done);
     return Promise.resolve();
   }
   (function pullToRefresh() {
@@ -927,10 +935,33 @@ function kidsToggle() {
   })();
 
   // ---------- router ----------
+  var lastPolicyFetch = 0, policyBusy = null;
+  // Pravidla z Hubu se načtou na pozadí; stránka se vykreslí hned z uložené kopie (bez kopie se počká jednou).
+  function ensurePolicy(force) {
+    if (!hubOn()) return Promise.resolve(false);
+    if (!hubPolicy) { try { var c = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null'); if (c) hubPolicy = c.policy; } catch (e) { /* bez kopie */ } }
+    if (hubPolicy && !force && Date.now() - lastPolicyFetch < 20000) return Promise.resolve(false);
+    if (!policyBusy) {
+      lastPolicyFetch = Date.now();
+      var oldRev = hubPolicy && hubPolicy.rev, oldSt = hubStatus;
+      policyBusy = refreshPolicy().then(function () { policyBusy = null; return (hubPolicy && hubPolicy.rev) !== oldRev || hubStatus !== oldSt; }, function () { policyBusy = null; return false; });
+    }
+    return policyBusy;
+  }
   function route() {
     var hash = location.hash || '#/';
     if (foreignTimer && !/^#\/watch\//.test(hash)) { clearInterval(foreignTimer); foreignTimer = null; }
-    if (hubOn() && !window.__fsFresh) { return refreshPolicy().then(function () { window.__fsFresh = true; try { route(); } finally { window.__fsFresh = false; } }); }
+    if (hubOn()) {
+      if (!hubPolicy) { try { var c0 = JSON.parse(localStorage.getItem('fs_policy_cache') || 'null'); if (c0) hubPolicy = c0.policy; } catch (e) { /* bez kopie */ } }
+      // Přehrávání a hledání se nikdy neřídí zastaralými pravidly: tam se před vykreslením ověří čerstvost (u dostupného Hubu pár milisekund).
+      if (!hubPolicy || /^#\/(watch|search)\//.test(hash)) return ensurePolicy(true).then(renderRoute);
+      renderRoute();
+      return ensurePolicy(false).then(function (changed) { if (changed && !/^#\/watch\//.test(location.hash || '')) renderRoute(); });
+    }
+    return renderRoute();
+  }
+  function renderRoute() {
+    var hash = location.hash || '#/';
     if (hash === '#/hub') return hubLoginView();
     var m = /^#\/watch\/([A-Za-z0-9_-]{11})(\?s=1)?$/.exec(hash);
     if (m) return viewWatch(m[1], !!m[2]);
