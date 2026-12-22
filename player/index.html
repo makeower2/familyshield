@@ -10,9 +10,10 @@
 <header class="top">
   <a class="brand" href="#/"><span class="logo" aria-hidden="true"></span>FamilyShield</a>
   <form id="hsearch" class="hs" role="search"><input id="hq" type="search" placeholder="Hledat videa" aria-label="Hledat videa" autocomplete="off"><button class="primary" type="submit" id="hgo" aria-label="Hledat">Hledat</button></form>
-  <nav><a href="#/" data-nav="home">Domů</a><a href="#/favorites" data-nav="fav">Oblíbené</a><a href="#/history" data-nav="hist">Historie</a><a href="#/parent" data-nav="parent">Rodič</a><span id="kidsbadge" class="badge ok">Dětský režim</span></nav>
+  <nav><a href="#/" data-nav="home">Domů</a><a href="#/channels" data-nav="chan">Kanály</a><a href="#/favorites" data-nav="fav">Oblíbené</a><a href="#/history" data-nav="hist">Historie</a><a href="#/parent" id="navparent" data-nav="parent" hidden>Rodič</a><a href="#" id="protect" data-nav="protect" hidden>Ochrana zařízení</a><a href="#/parent" id="lock" title="Pro rodiče (PIN)" aria-label="Pro rodiče">🔒</a><a href="#" id="lockout" hidden>Zamknout</a><span id="kidsbadge" class="badge ok">Dětský režim</span></nav>
 </header>
 <main id="app" aria-live="polite"></main>
+<footer id="ver" class="muted" style="text-align:center;padding:12px"></footer>
 <script src="app.js"></script>
 </body>
 </html>

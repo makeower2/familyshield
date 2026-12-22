@@ -39,7 +39,7 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
-        Limits { req_per_min: 120, yt_per_token_hour: 60, yt_global_day: 3000, search_per_token_hour: 20, search_global_day: 90 }
+        Limits { req_per_min: 120, yt_per_token_hour: 300, yt_global_day: 3000, search_per_token_hour: 20, search_global_day: 90 }
     }
 }
 impl Limits {
@@ -859,7 +859,7 @@ async fn yt_uploads(State(a): State<S>, Extension(who): Extension<Caller>, Query
     if a.yt.key.is_none() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "YouTube API key is not configured on the hub".into()));
     }
-    a.yt_budget(&who, 2)?;
+    a.yt_budget(&who, 1)?;
     let (cfg, ch2) = (a.yt.clone(), ch.clone());
     let ids = tokio::task::spawn_blocking(move || youtube::fetch_uploads(&cfg, &ch2))
         .await
@@ -960,10 +960,15 @@ async fn yt_channel(State(a): State<S>, Extension(who): Extension<Caller>, Query
             info
         }
     };
+    if q.info.is_some() {
+        return Ok(Json(json!({"channel": info, "ids": []})));
+    }
     let Json(up) = yt_uploads(State(a), Extension(who), Query(ChanQ { channel: ch })).await?;
     Ok(Json(json!({"channel": info, "ids": up["ids"]})))
 }
 #[derive(Deserialize)]
 struct ChanQ2 {
     id: String,
+    /// `info=1`: only name/picture/description (no uploads), for channel lists.
+    info: Option<String>,
 }

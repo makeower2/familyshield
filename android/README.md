@@ -32,3 +32,7 @@ Potřebuje Android SDK 34 (`local.properties` s `sdk.dir`).
 Tlačítko „Otevřít přehrávač“ spustí `player/` (zabalený do APK) ve WebView na `https://appassets.androidplatform.net/player/` – bezpečný původ, takže PIN (WebCrypto) funguje bez HTTPS hostingu. Přehrávač se na Hub připojuje stejně jako ve webu (`#/hub`); Hub musí běžet na počítači v síti: `fs-hub --addr 0.0.0.0:8787 --cors-origin https://appassets.androidplatform.net` a v přehrávači zadat `http://<IP počítače>:8787`. Aplikace proto povoluje http (`usesCleartextTraffic`) a smíšený obsah jen pro tento WebView.
 
 Neověřeno na zařízení: přehrávání přes YouTube IFrame z tohoto původu (možné chyby 150/153), spárování s Hubem po síti, chování mimo domácí síť (bez Hubu platí jen uložená pravidla). Oficiální YouTube a Brave přehrávač **nezablokuje**.
+
+## Blokační seznam
+
+`app/src/main/assets/blocklist.txt` = StevenBlack/hosts (MIT, ~92 000 domén) + doplněk reklamních sítí v mobilních hrách (AppLovin, Vungle, Unity Ads, IronSource, Mintegral, InMobi, Chartboost, …; celé domény i s podddoménami). Test `bundled_blocklist_blocks_game_ads_but_not_the_app` (core-android) hlídá, že seznam blokuje herní reklamy a nikdy nezablokuje YouTube, ytimg, googleapis ani doménu přehrávače. Reklamy se rozhodují jen podle DNS: aplikace s vlastním DoH nebo zapnuté Soukromé DNS filtr obejdou, reklama doručená ze stejné domény jako hra se nedá oddělit.

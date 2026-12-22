@@ -104,4 +104,30 @@ mod tests {
         assert_eq!(handle(&e, &p, [10, 111, 0, 1])[0], 2);
         assert_eq!(handle(&e, &p[..10], [10, 111, 0, 1]), vec![0, 0, 0]);
     }
+
+    fn query_tag(e: &Engine, name: &str) -> u8 {
+        let mut q = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in name.split('.') { q.push(l.len() as u8); q.extend_from_slice(l.as_bytes()); }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let total = 28 + q.len();
+        let mut p = vec![0x45, 0, (total >> 8) as u8, total as u8, 0, 0, 0x40, 0, 64, 17, 0, 0, 10, 111, 0, 2, 10, 111, 0, 1];
+        p.extend_from_slice(&[0x9C, 0x40, 0, 53, ((8 + q.len()) >> 8) as u8, (8 + q.len()) as u8, 0, 0]);
+        p.extend_from_slice(&q);
+        handle(e, &p, [10, 111, 0, 1])[0]
+    }
+
+    /// The bundled Android list: real size, builds fast enough, blocks game ad networks, never touches what the app needs.
+    #[test]
+    fn bundled_blocklist_blocks_game_ads_but_not_the_app() {
+        let list = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../android/app/src/main/assets/blocklist.txt")).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = build_engine(&list, "", "", false);
+        eprintln!("built engine from {} bytes in {:?}", list.len(), t0.elapsed());
+        for d in ["ads.applovin.com", "rt.applovin.com", "x.vungle.com", "init.supersonicads.com", "outcome-ssp.supersonicads.com", "a.adcolony.com", "live.chartboost.com", "unityads.unity3d.com", "sdk.mbridge.com", "ads.inmobi.com", "pagead2.googlesyndication.com", "doubleclick.net", "ads.mopub.com"] {
+            assert_eq!(query_tag(&e, d), 1, "{d} should be blocked");
+        }
+        for d in ["www.youtube.com", "i.ytimg.com", "s.ytimg.com", "www.googleapis.com", "www.gstatic.com", "appassets.androidplatform.net", "mtalk.google.com", "www.google.com", "play.googleapis.com", "github.com", "unity3d.com", "cdn.unity3d.com", "rr1---sn-aaa.googlevideo.com", "yt3.ggpht.com"] {
+            assert_eq!(query_tag(&e, d), 2, "{d} must NOT be blocked");
+        }
+    }
 }

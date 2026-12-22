@@ -53,7 +53,7 @@ const UPLOADS = { UCgood: ['GOODVIDEO01'] };
     await check('https://www.youtube.com/watch?v=GOODVIDEO01');
     await page.waitForSelector('text=musí schválit rodič');
     await page.click('text=Požádat o schválení');
-    await page.click('nav a[data-nav=parent]');
+    await page.click('#lock');
     await page.fill('#newpin', '12');
     await page.click('#setpin');
     await page.waitForSelector('text=PIN musí mít');
