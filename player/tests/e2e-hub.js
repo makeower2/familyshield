@@ -161,7 +161,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await child.waitForSelector('#results .card');
     const found = await child.locator('#results .card a.vt').allTextContents();
     assert.deepStrictEqual(found, ['Pohádka o kuřátku'], 'only the allowed result is shown, blocked ones are hidden');
-    await child.waitForSelector('text=skrytých pravidly rodiče');
+    await child.waitForSelector('text=skryto pravidly');
 
     // ---- parent token saved on the device, protected by a PIN: survives closing the app, needs the PIN to reopen
     const pw = await pctx.newPage();

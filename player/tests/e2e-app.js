@@ -73,7 +73,7 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await api('POST', '/v1/rules/similar', { video_id: 'Skibidi0001', similar: { tags: ['skibidi toilet'] } });
     await pg.fill('#hq', 'pohádky'); await pg.click('#hgo');
     await pg.waitForSelector('#results .vcard');
-    await pg.waitForSelector('text=skrytých pravidly rodiče');
+    await pg.waitForSelector('text=skryto pravidly');
     assert.deepStrictEqual((await titles('#results')).sort(), ['Pohádka o kuřátku', 'Pohádka o myšce']);
     assert.ok(await pg.locator('#results >> text=Cizí video o pohádkách').count() === 1, 'unknown video is listed as waiting for approval');
     await pg.click('#results button:has-text("Požádat o schválení")'); await pg.waitForSelector('text=Žádost odeslána rodiči');
