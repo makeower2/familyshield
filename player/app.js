@@ -575,21 +575,6 @@
       if (m.made_for_kids) info.appendChild(h('p', {}, [h('span', { class: 'badge', title: 'Štítek nastavuje autor videa; není zárukou bezpečí.' }, ['štítek „pro děti“ od autora – není záruka'])]));
       pushWatched(m);
       log({ id: id, title: m.title, decision: 'play', reason: '' });
-      var sq = h('input', { type: 'search', placeholder: 'Hledat jiné video', 'aria-label': 'Hledat jiné video', id: 'sideq' });
-      var sres = h('div', { id: 'sideres' });
-      var sform = h('form', { class: 'row', id: 'sideform' }, [sq, h('button', { type: 'submit', class: 'primary', id: 'sidego' }, ['Hledat'])]);
-      sform.addEventListener('submit', function (ev) {
-        ev.preventDefault(); var q = sq.value.trim(); sres.textContent = '';
-        if (q.replace(/\s+/g, '').length < 2) return;
-        sres.appendChild(notice('', 'Hledám…'));
-        search(q).then(evalMany).then(function (rs) {
-          sres.textContent = ''; sres.appendChild(h('h2', {}, ['Výsledky: ' + q])); var n = 0;
-          rs.forEach(function (r) { if (allowed(r) && r.meta.id !== id) { sres.appendChild(card(r.meta)); n++; } });
-          if (!n) sres.appendChild(h('p', { class: 'muted' }, ['Nic vhodného jsem nenašel.']));
-          sres.appendChild(btn('Zavřít výsledky', '', function () { sres.textContent = ''; }));
-        }).catch(function (e) { sres.textContent = ''; sres.appendChild(notice('block', 'Hledání se nepovedlo: ' + e.message)); });
-      });
-      side.appendChild(sform); side.appendChild(sres);
       side.appendChild(h('h2', {}, ['Další videa']));
       var sl = h('div', { id: 'sidelist' }, [notice('', 'Načítám…')]); side.appendChild(sl);
       function loadSide() {

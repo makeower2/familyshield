@@ -88,10 +88,11 @@ const FAKE_IFRAME_API = `window.__yt = []; window.YT = { Player: function (el, o
     await pg.waitForSelector('#sidelist .vcard'); // 8: next videos
     const side = await titles('#sidelist'); assert.ok(side.includes('Video z druhého kanálu'), 'suggestions also come from the other approved channel: ' + side);
     assert.ok(side.includes('Pohádka o myšce') && !side.includes('Horror pohádka pro odvážné') && !side.includes('Skibidi mix'), 'side: ' + side);
-    await pg.fill('#sideq', 'pohádky'); await pg.click('#sidego');
-    await pg.waitForSelector('#sideres .vcard');
-    assert.ok(!(await titles('#sideres')).includes('Skibidi mix'), 'search at the video hides blocked relatives');
-    assert.strictEqual(await pg.locator('#vtitle').innerText(), 'Pohádka o kuřátku', 'still on the same video');
+    await pg.fill('#hq', 'pohádky'); await pg.click('#hgo');
+    await pg.waitForSelector('#results .vcard');
+    assert.ok(!(await titles('#results')).includes('Skibidi mix'), 'search from the video page hides blocked relatives');
+    await pg.goBack(); await pg.waitForSelector('#vtitle'); await pg.waitForFunction(() => window.__yt && window.__yt.length >= 1);
+    assert.strictEqual(await pg.locator('#vtitle').innerText(), 'Pohádka o kuřátku', 'back on the same video');
     await shot('3-detail');
     // YouTube's own in-player suggestions: a blocked one is refused and the original video restored; an allowed one opens in the app
     await pg.evaluate(() => { window.__curVid = 'Skibidi0001'; });
